@@ -48,7 +48,157 @@ except ImportError:
         sys.exit(1)
 args = utils.parse_script_args("Export VPCs, subnets, IGWs, NAT gateways, and Elastic IPs to Excel")
 
-def _build_vpc_row(vpc, region, ec2_client):
+# Exclusion states that mean the exclusion is not in force. Any other state
+# (including in-progress ones) is reported, never silently dropped.
+# Source: VpcBlockPublicAccessExclusion API reference (state valid values).
+_BPA_INACTIVE_EXCLUSION_STATES = frozenset({'delete-complete', 'deleted-complete', 'create-failed'})
+
+
+def _error_code(exc):
+    """Return the AWS error code for a ClientError, else the exception class name."""
+    response = getattr(exc, 'response', None)
+    if isinstance(response, dict):
+        code = response.get('Error', {}).get('Code')
+        if code:
+            return code
+    return type(exc).__name__
+
+
+def _collect_bpa_region(ec2_client, region):
+    """
+    Look up VPC Block Public Access (BPA) once for a region.
+
+    DescribeVpcBlockPublicAccessOptions takes no VPC filter and returns one
+    region-level object; DescribeVpcBlockPublicAccessExclusions lists the
+    VPC- and subnet-level exclusions (NextToken pagination, no boto3
+    paginator). Nothing here raises: every failure becomes a stated value so
+    a control that could not be checked is never reported as Off (Issue #305).
+
+    Returns:
+        dict with ``status`` ('ok' or 'unavailable'/'failed' with ``text``),
+        and for 'ok': ``mode``, ``exclusions`` (list), ``exclusions_error``
+        (str or None), ``subnet_vpc`` (subnet id -> vpc id, or None) and
+        ``subnet_error`` (str or None).
+    """
+    if not hasattr(ec2_client, 'describe_vpc_block_public_access_options'):
+        # Operation first ships in boto3/botocore 1.35.65 (the repo floor, #213).
+        text = f"Unavailable (boto3 below {utils.BOTO3_MIN_VERSION})"
+        utils.log_warning(
+            f"VPC Block Public Access API not in this boto3/botocore ({region}); "
+            f"upgrade with: {utils.sdk_upgrade_command_str()}"
+        )
+        return {'status': 'unavailable', 'text': text}
+
+    try:
+        options = ec2_client.describe_vpc_block_public_access_options().get(
+            'VpcBlockPublicAccessOptions') or {}
+    except Exception as e:
+        code = _error_code(e)
+        utils.log_warning(f"VPC Block Public Access lookup failed in {region}: {code}")
+        return {'status': 'failed', 'text': f"Lookup failed ({code})"}
+
+    mode = options.get('InternetGatewayBlockMode')
+    if not mode:
+        # A response without the mode is not evidence that BPA is off.
+        return {'status': 'failed', 'text': "Lookup failed (no InternetGatewayBlockMode in response)"}
+
+    result = {
+        'status': 'ok', 'mode': mode, 'exclusions': [], 'exclusions_error': None,
+        'subnet_vpc': None, 'subnet_error': None,
+    }
+
+    try:
+        token = None
+        while True:
+            params = {'NextToken': token} if token else {}
+            page = ec2_client.describe_vpc_block_public_access_exclusions(**params)
+            result['exclusions'].extend(page.get('VpcBlockPublicAccessExclusions', []))
+            token = page.get('NextToken')
+            if not token:
+                break
+    except Exception as e:
+        code = _error_code(e)
+        utils.log_warning(f"VPC Block Public Access exclusions lookup failed in {region}: {code}")
+        result['exclusions_error'] = code
+        result['exclusions'] = []
+        return result
+
+    result['exclusions'] = [
+        x for x in result['exclusions']
+        if x.get('State') not in _BPA_INACTIVE_EXCLUSION_STATES
+    ]
+
+    # A subnet exclusion names only the subnet, so map subnet -> VPC (only
+    # when there is a subnet exclusion to attribute).
+    if any(':subnet/' in (x.get('ResourceArn') or '') for x in result['exclusions']):
+        try:
+            mapping = {}
+            for page in ec2_client.get_paginator('describe_subnets').paginate():
+                for subnet in page.get('Subnets', []):
+                    mapping[subnet.get('SubnetId')] = subnet.get('VpcId')
+            result['subnet_vpc'] = mapping
+        except Exception as e:
+            result['subnet_error'] = _error_code(e)
+            utils.log_warning(f"Subnet lookup for BPA exclusions failed in {region}: {result['subnet_error']}")
+
+    return result
+
+
+def _bpa_for_vpc(bpa, vpc_id):
+    """
+    Combine the region BPA result with the exclusions that apply to one VPC.
+
+    Returns:
+        tuple: (Block Public Access value, BPA Exclusions detail text).
+
+    NOTE (unverified, Issue #305): the exclusion object carries no VpcId or
+    SubnetId, only ``ResourceArn``. AWS documents that field only as "the ARN
+    of the exclusion". This code assumes it is the ARN of the excluded
+    resource (``...:vpc/vpc-id`` or ``...:subnet/subnet-id``). Validate with a
+    real exclusion; an ARN matching neither form is surfaced, not ignored.
+    """
+    if bpa is None:
+        return 'Unavailable (not looked up)', 'N/A'
+    if bpa['status'] != 'ok':
+        return bpa['text'], 'N/A'
+
+    mode = bpa['mode']
+    value = mode.capitalize()
+    # While mode is off, exclusions have no effect; they are still listed.
+    if bpa['exclusions_error']:
+        return f"{value} (exclusions lookup failed ({bpa['exclusions_error']}))", 'N/A'
+
+    vpc_excl, subnet_excl, unknown = [], [], []
+    for excl in bpa['exclusions']:
+        arn = excl.get('ResourceArn') or ''
+        label = f"{excl.get('ExclusionId', 'unknown')}={excl.get('InternetGatewayExclusionMode', 'unknown')}"
+        if arn.endswith(f":vpc/{vpc_id}"):
+            vpc_excl.append(label)
+        elif ':subnet/' in arn:
+            subnet_id = arn.rsplit(':subnet/', 1)[1]
+            if bpa['subnet_vpc'] is None:
+                unknown.append(f"{label} (subnet lookup failed ({bpa['subnet_error']}))")
+            elif bpa['subnet_vpc'].get(subnet_id) == vpc_id:
+                subnet_excl.append(f"{subnet_id}:{label}")
+        elif ':vpc/' not in arn:
+            unknown.append(f"{label} (unrecognized ARN)")
+
+    details = []
+    if vpc_excl:
+        details.append("VPC excluded: " + ', '.join(vpc_excl))
+        if mode != 'off':
+            value = f"{value} - VPC excluded"
+    if subnet_excl:
+        details.append("Subnets excluded: " + ', '.join(subnet_excl))
+        if mode != 'off':
+            value = f"{value} - Partial ({len(subnet_excl)} subnet exclusion(s))"
+    if unknown:
+        details.append("Unattributed: " + ', '.join(unknown))
+        value = f"{value} (+{len(unknown)} exclusion(s) not attributable)"
+    return value, '; '.join(details) if details else 'None'
+
+
+def _build_vpc_row(vpc, region, ec2_client, bpa=None):
     """
     Build the export row for a single VPC.
 
@@ -62,6 +212,8 @@ def _build_vpc_row(vpc, region, ec2_client):
         vpc (dict): A single Vpcs entry from describe_vpcs.
         region (str): AWS region name.
         ec2_client: Boto3 EC2 client for the region.
+        bpa (dict): Region-level result of _collect_bpa_region(). When omitted
+            the Block Public Access columns say so rather than guessing.
 
     Returns:
         dict: The assembled VPC row.
@@ -140,23 +292,9 @@ def _build_vpc_row(vpc, region, ec2_client):
     except Exception as e:
         utils.log_warning(f"Error getting main NACL for VPC {vpc_id}: {e}")
 
-    # Get Block Public Access settings (VPC-level BPA for IPv4)
-    # Note: This is a newer feature and might not be available in all regions/accounts
-    block_public_access = 'Off'  # Default to 'Off' to match AWS console behavior
-    try:
-        bpa_response = ec2_client.describe_vpc_block_public_access_options(
-            VpcIds=[vpc_id]
-        )
-        bpa_options = bpa_response.get('VpcBlockPublicAccessOptions')
-        if bpa_options:
-            bpa_option = bpa_options[0]
-            internet_gateway_block_mode = bpa_option.get('InternetGatewayBlockMode', 'off')
-            # Capitalize first letter to match AWS console display
-            block_public_access = internet_gateway_block_mode.capitalize() if internet_gateway_block_mode else 'Off'
-    except Exception:
-        # If API call fails entirely (feature not available in region), show 'Off'
-        # This matches AWS console behavior where the feature just shows as disabled
-        block_public_access = 'Off'
+    # Block Public Access is a region-level setting plus per-VPC/subnet
+    # exclusions; both were looked up once for the region (Issue #305).
+    block_public_access, bpa_exclusions = _bpa_for_vpc(bpa, vpc_id)
 
     # Format tags as string for better readability
     tags_str = ', '.join([f"{k}={v}" for k, v in vpc_tags.items()]) if vpc_tags else 'N/A'
@@ -172,7 +310,9 @@ def _build_vpc_row(vpc, region, ec2_client):
         'Main Route Table': main_route_table,
         'Main NACL': main_nacl,
         'Default VPC': default_vpc,
-        'Tags': tags_str
+        'Tags': tags_str,
+        # Appended last so existing column positions are unchanged (Issue #305)
+        'BPA Exclusions': bpa_exclusions,
     }
 
 
@@ -216,13 +356,17 @@ def collect_vpc_data_for_region(region):
 
     utils.log_info(f"Found {len(vpcs)} VPCs in AWS region {region}")
 
+    # Block Public Access is region-level: look it up once, not once per VPC.
+    # Zero VPCs means nothing to label, so skip the calls entirely.
+    bpa = _collect_bpa_region(ec2_client, region) if vpcs else None
+
     # Process each VPC. One malformed VPC must not sink the region, so each
     # is built inside try/except; failures are logged and skipped.
     skipped = 0
     for vpc in vpcs:
         vpc_id_for_log = vpc.get('VpcId', 'Unknown')
         try:
-            vpc_data.append(_build_vpc_row(vpc, region, ec2_client))
+            vpc_data.append(_build_vpc_row(vpc, region, ec2_client, bpa))
         except Exception as e:
             skipped += 1
             utils.log_error(f"Skipping VPC '{vpc_id_for_log}' in {region} due to a processing error", e)

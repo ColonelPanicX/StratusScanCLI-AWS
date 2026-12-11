@@ -138,3 +138,159 @@ class TestSilentCollectionFailureRegression:
 
         with pytest.raises(botocore.exceptions.ClientError):
             collect_vpc_data_for_region(REGION)
+
+
+class _FakeBpaEc2:
+    """Minimal EC2 stand-in for the BPA lookups.
+
+    moto does not implement VPC Block Public Access and the project's pinned
+    boto3 may predate the operations (floor 1.35.65), so Stubber is unusable.
+    """
+
+    def __init__(self, options=None, exclusions=None, options_error=None,
+                 exclusions_error=None, subnets=None):
+        self._options = options
+        self._exclusions = exclusions or []
+        self._options_error = options_error
+        self._exclusions_error = exclusions_error
+        self._subnets = subnets or {}
+        self.options_calls = 0
+
+    def describe_vpc_block_public_access_options(self, **kwargs):
+        assert not kwargs, "operation takes no VpcIds"
+        self.options_calls += 1
+        if self._options_error:
+            raise self._options_error
+        return {"VpcBlockPublicAccessOptions": self._options}
+
+    def describe_vpc_block_public_access_exclusions(self, **kwargs):
+        if self._exclusions_error:
+            raise self._exclusions_error
+        # Two pages to exercise NextToken handling.
+        if not kwargs.get("NextToken") and len(self._exclusions) > 1:
+            return {"VpcBlockPublicAccessExclusions": self._exclusions[:1], "NextToken": "t"}
+        rest = self._exclusions[1:] if kwargs.get("NextToken") else self._exclusions
+        return {"VpcBlockPublicAccessExclusions": rest}
+
+    def get_paginator(self, name):
+        assert name == "describe_subnets"
+        subnets = self._subnets
+
+        class _P:
+            def paginate(self):
+                yield {"Subnets": [{"SubnetId": s, "VpcId": v} for s, v in subnets.items()]}
+
+        return _P()
+
+
+def _client_error(code):
+    return botocore.exceptions.ClientError({"Error": {"Code": code, "Message": "x"}}, "Op")
+
+
+def _excl(excl_id, arn, mode="allow-bidirectional", state="create-complete"):
+    return {"ExclusionId": excl_id, "ResourceArn": arn, "State": state,
+            "InternetGatewayExclusionMode": mode}
+
+
+ARN = "arn:aws:ec2:us-east-1:111122223333:"
+
+
+class TestBlockPublicAccess:
+    """Issue #305: BPA must be read from the region-level API and never default to Off."""
+
+    def _row(self, client):
+        bpa = vpc_data_export._collect_bpa_region(client, REGION)
+        return vpc_data_export._bpa_for_vpc(bpa, "vpc-1")
+
+    def test_mode_off_is_reported_off(self):
+        value, detail = self._row(_FakeBpaEc2({"InternetGatewayBlockMode": "off"}))
+        assert value == "Off" and detail == "None"
+
+    def test_block_bidirectional_without_exclusions(self):
+        client = _FakeBpaEc2({"InternetGatewayBlockMode": "block-bidirectional"})
+        value, detail = self._row(client)
+        assert value == "Block-bidirectional" and detail == "None"
+        assert client.options_calls == 1
+
+    def test_region_lookup_happens_once_for_many_vpcs(self):
+        client = _FakeBpaEc2({"InternetGatewayBlockMode": "block-ingress"})
+        bpa = vpc_data_export._collect_bpa_region(client, REGION)
+        for vpc_id in ("vpc-1", "vpc-2", "vpc-3"):
+            vpc_data_export._bpa_for_vpc(bpa, vpc_id)
+        assert client.options_calls == 1
+
+    def test_vpc_exclusion_applies_only_to_that_vpc(self):
+        client = _FakeBpaEc2(
+            {"InternetGatewayBlockMode": "block-bidirectional"},
+            [_excl("vpcbpa-excl-1", ARN + "vpc/vpc-1")],
+        )
+        bpa = vpc_data_export._collect_bpa_region(client, REGION)
+        value, detail = vpc_data_export._bpa_for_vpc(bpa, "vpc-1")
+        assert value == "Block-bidirectional - VPC excluded"
+        assert "vpcbpa-excl-1=allow-bidirectional" in detail
+        other, _ = vpc_data_export._bpa_for_vpc(bpa, "vpc-2")
+        assert other == "Block-bidirectional"
+
+    def test_subnet_exclusion_is_partial_and_paginated(self):
+        client = _FakeBpaEc2(
+            {"InternetGatewayBlockMode": "block-bidirectional"},
+            [_excl("e1", ARN + "subnet/subnet-a", "allow-egress"),
+             _excl("e2", ARN + "subnet/subnet-b")],
+            subnets={"subnet-a": "vpc-1", "subnet-b": "vpc-2"},
+        )
+        bpa = vpc_data_export._collect_bpa_region(client, REGION)
+        value, detail = vpc_data_export._bpa_for_vpc(bpa, "vpc-1")
+        assert value == "Block-bidirectional - Partial (1 subnet exclusion(s))"
+        assert "subnet-a:e1=allow-egress" in detail
+        value2, _ = vpc_data_export._bpa_for_vpc(bpa, "vpc-2")
+        assert "Partial (1 subnet exclusion(s))" in value2
+
+    def test_deleted_exclusion_is_ignored(self):
+        client = _FakeBpaEc2(
+            {"InternetGatewayBlockMode": "block-bidirectional"},
+            [_excl("e1", ARN + "vpc/vpc-1", state="delete-complete")],
+        )
+        value, _ = self._row(client)
+        assert value == "Block-bidirectional"
+
+    def test_options_failure_is_stated_not_off(self):
+        value, _ = self._row(_FakeBpaEc2(options_error=_client_error("UnauthorizedOperation")))
+        assert value == "Lookup failed (UnauthorizedOperation)"
+        assert "Off" not in value
+
+    def test_exclusions_failure_is_stated(self):
+        client = _FakeBpaEc2({"InternetGatewayBlockMode": "block-bidirectional"},
+                             exclusions_error=_client_error("AccessDenied"))
+        value, _ = self._row(client)
+        assert "lookup failed (AccessDenied)" in value
+
+    def test_below_sdk_floor_is_stated(self):
+        class _Old:
+            pass
+
+        value, _ = self._row(_Old())
+        assert value == f"Unavailable (boto3 below {vpc_data_export.utils.BOTO3_MIN_VERSION})"
+
+    def test_region_without_vpcs_makes_no_bpa_calls(self, monkeypatch):
+        class _NoVpcs:
+            def get_paginator(self, name):
+                class _P:
+                    def paginate(self):
+                        yield {"Vpcs": []}
+                return _P()
+
+        called = []
+        monkeypatch.setattr(vpc_data_export, "_collect_bpa_region",
+                            lambda *a, **k: called.append(1))
+        monkeypatch.setattr(vpc_data_export.utils, "get_boto3_client",
+                            lambda *a, **k: _NoVpcs())
+        assert collect_vpc_data_for_region(REGION) == []
+        assert called == []
+
+    @mock_aws
+    def test_end_to_end_row_has_bpa_columns_appended(self):
+        ec2 = boto3.client("ec2", region_name=REGION)
+        ec2.create_vpc(CidrBlock="10.50.0.0/16")
+        rows = collect_vpc_data_for_region(REGION)
+        assert rows and list(rows[0])[-1] == "BPA Exclusions"
+        assert all(r["Block Public Access"] for r in rows)
