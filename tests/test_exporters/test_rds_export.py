@@ -267,3 +267,184 @@ class TestSilentCollectionFailureRegression:
 
         with pytest.raises(botocore.exceptions.ClientError):
             get_rds_instances(REGION)
+
+
+class TestRdsRatesAreNeverDerived:
+    """Issue #304: every rate is one feed row; a missing row is N/A with a reason."""
+
+    @staticmethod
+    def _key(engine, edition, license_model, deployment):
+        import pricing_feed
+
+        return pricing_feed.rds_rate_key(engine, edition, license_model, deployment)
+
+    def _pricing(self):
+        k = self._key
+        return {
+            "db.m5.large": {
+                k("MySQL", "", "No license required", "Single-AZ"): 100.0,
+                k("MySQL", "", "No license required", "Multi-AZ"): 210.0,  # deliberately not 2x
+                k("SQL Server", "Standard", "License included", "Single-AZ"): 700.0,
+                k("SQL Server", "Enterprise", "License included", "Single-AZ"): 2100.0,
+                k("SQL Server", "Web", "License included", "Single-AZ"): 200.0,
+            }
+        }
+
+    def test_multi_az_uses_the_multi_az_row(self):
+        cost, reason = rds_export.calculate_rds_monthly_cost(
+            "db.m5.large", "mysql", self._pricing(), multi_az="Yes"
+        )
+        assert (cost, reason) == (210.0, "")
+
+    def test_single_az_uses_the_single_az_row(self):
+        cost, _ = rds_export.calculate_rds_monthly_cost(
+            "db.m5.large", "mysql", self._pricing(), multi_az="No"
+        )
+        assert cost == 100.0
+
+    def test_missing_multi_az_row_is_na_not_a_multiple(self):
+        cost, reason = rds_export.calculate_rds_monthly_cost(
+            "db.m5.large", "sqlserver-se", self._pricing(),
+            license_model="license-included", multi_az="Yes",
+        )
+        assert cost == "N/A"
+        assert "Multi-AZ" in reason
+
+    def test_sql_server_editions_are_priced_separately(self):
+        prices = {}
+        for engine in ("sqlserver-ex", "sqlserver-web", "sqlserver-se", "sqlserver-ee"):
+            prices[engine], _ = rds_export.calculate_rds_monthly_cost(
+                "db.m5.large", engine, self._pricing(),
+                license_model="license-included", multi_az="No",
+            )
+        assert prices["sqlserver-ee"] == 2100.0
+        assert prices["sqlserver-se"] == 700.0
+        assert prices["sqlserver-web"] == 200.0
+        assert prices["sqlserver-ee"] != prices["sqlserver-se"]
+        # No Express row in this table: N/A, not Standard's rate.
+        assert prices["sqlserver-ex"] == "N/A"
+
+    def test_unknown_license_model_is_na(self):
+        cost, reason = rds_export.calculate_rds_monthly_cost(
+            "db.m5.large", "sqlserver-se", self._pricing(),
+            license_model=None, multi_az="No",
+        )
+        assert cost == "N/A"
+        assert "license" in reason
+
+    def test_unmapped_engine_is_na(self):
+        cost, reason = rds_export.calculate_rds_monthly_cost(
+            "db.m5.large", "custom-oracle-ee", self._pricing(), multi_az="No"
+        )
+        assert cost == "N/A"
+        assert "custom-oracle-ee" in reason
+
+    def test_unknown_multi_az_is_na(self):
+        cost, _ = rds_export.calculate_rds_monthly_cost(
+            "db.m5.large", "mysql", self._pricing(), multi_az="N/A"
+        )
+        assert cost == "N/A"
+
+    def _records(self):
+        k = self._key
+        return {
+            "db.m5.large": {
+                "pricing": {
+                    "us-east-1": {"rates": {k("MySQL", "", "No license required", "Single-AZ"): 124.83}},
+                    # GovCloud block exists but lacks the MySQL row.
+                    "us-gov-west-1": {"rates": {k("PostgreSQL", "", "No license required", "Single-AZ"): 149.65}},
+                }
+            },
+            "db.only.commercial": {
+                "pricing": {"us-east-1": {"rates": {k("MySQL", "", "No license required", "Single-AZ"): 1.0}}}
+            },
+        }
+
+    def test_govcloud_missing_rate_is_na_not_commercial(self, monkeypatch):
+        monkeypatch.setattr(
+            rds_export.utils, "get_pricing_data", lambda offer: (self._records(), {"source": "bundled-snapshot"})
+        )
+        pricing, _prov, pricing_region = rds_export.load_rds_pricing_data("us-gov-west-1")
+        assert pricing_region == "us-gov-west-1"
+        # A class absent from the GovCloud block has no entry at all.
+        assert "db.only.commercial" not in pricing
+        cost, _ = rds_export.calculate_rds_monthly_cost(
+            "db.m5.large", "mysql", pricing, multi_az="No"
+        )
+        assert cost == "N/A"  # the commercial 124.83 must not leak through
+        cost, _ = rds_export.calculate_rds_monthly_cost(
+            "db.only.commercial", "mysql", pricing, multi_az="No"
+        )
+        assert cost == "N/A"
+
+    def test_commercial_reads_the_commercial_block(self, monkeypatch):
+        monkeypatch.setattr(
+            rds_export.utils, "get_pricing_data", lambda offer: (self._records(), {"source": "bundled-snapshot"})
+        )
+        pricing, _prov, pricing_region = rds_export.load_rds_pricing_data("us-east-1")
+        assert pricing_region == "us-east-1"
+        cost, _ = rds_export.calculate_rds_monthly_cost(
+            "db.m5.large", "mysql", pricing, multi_az="No"
+        )
+        assert cost == 124.83
+
+    def test_row_cost_note_explains_the_na(self):
+        row = rds_export._build_instance_data(
+            {"DBInstanceIdentifier": "x", "Engine": "sqlserver-ee", "DBInstanceClass": "db.m5.large",
+             "LicenseModel": "license-included", "MultiAZ": False},
+            REGION, None, {}, {}, "Estimate (us-east-1 pricing; test)",
+        )
+        assert row["Monthly Cost (On-Demand)"] == "N/A"
+        assert row["Cost Note"].startswith("Estimate (us-east-1 pricing; test); ")
+        assert "no db.m5.large rate" in row["Cost Note"]
+
+    def test_row_cost_note_is_plain_when_priced(self):
+        pricing = {"db.m5.large": {self._key("MySQL", "", "No license required", "Single-AZ"): 124.83}}
+        row = rds_export._build_instance_data(
+            {"DBInstanceIdentifier": "x", "Engine": "mysql", "DBInstanceClass": "db.m5.large",
+             "MultiAZ": False, "AllocatedStorage": 10, "StorageType": "gp3"},
+            REGION, None, pricing, {"gp3": 0.08}, "Estimate (us-east-1 pricing; test)",
+        )
+        assert row["Monthly Cost (On-Demand)"] == 124.83
+        assert row["Cost Note"] == "Estimate (us-east-1 pricing; test)"
+
+    def test_dead_utils_rds_estimator_is_gone(self):
+        import utils
+
+        assert not hasattr(utils, "estimate_rds_monthly_cost")
+        assert not hasattr(utils, "_load_rds_instance_pricing")
+
+
+class TestTotalMonthlyCostNeedsBothParts:
+    """The total is a number only when instance and storage costs are both known."""
+
+    _KEY = "MySQL||No license required|Single-AZ"
+    _INSTANCE = {
+        "DBInstanceIdentifier": "x", "Engine": "mysql", "DBInstanceClass": "db.m5.large",
+        "MultiAZ": False, "AllocatedStorage": 100, "StorageType": "gp3",
+    }
+
+    def test_instance_rate_missing_total_is_na(self):
+        row = rds_export._build_instance_data(
+            self._INSTANCE, REGION, None, {}, {"gp3": 0.08}, "Estimate (test)"
+        )
+        assert row["Monthly Storage Cost"] == 8.0
+        assert row["Total Monthly Cost"] == "N/A"
+        assert row["Cost Note"].endswith("total N/A: instance rate unavailable")
+
+    def test_storage_rate_missing_total_is_na(self):
+        pricing = {"db.m5.large": {self._KEY: 124.83}}
+        row = rds_export._build_instance_data(
+            self._INSTANCE, REGION, None, pricing, {}, "Estimate (test)"
+        )
+        assert row["Monthly Cost (On-Demand)"] == 124.83
+        assert row["Total Monthly Cost"] == "N/A"
+        assert row["Cost Note"] == "Estimate (test); total N/A: storage rate unavailable"
+
+    def test_both_known_total_is_sum(self):
+        pricing = {"db.m5.large": {self._KEY: 124.83}}
+        row = rds_export._build_instance_data(
+            self._INSTANCE, REGION, None, pricing, {"gp3": 0.08}, "Estimate (test)"
+        )
+        assert row["Total Monthly Cost"] == 132.83
+        assert row["Cost Note"] == "Estimate (test)"

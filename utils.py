@@ -5054,58 +5054,6 @@ def load_instance_type_specs() -> dict[str, dict[str, Any]]:
         return specs
 
 
-def _load_rds_instance_pricing() -> dict[str, float]:
-    """
-    Build an ``{instance_class: hourly_rate_usd}`` map from rds-pricing.json.
-
-    Uses MySQL / us-east-1 on-demand monthly rate ÷ 730 as the hourly baseline.
-    Falls back to a small built-in table if rds-pricing.json is missing.
-    """
-    _defaults: dict[str, float] = {
-        "db.t3.micro": 0.017,
-        "db.t3.small": 0.034,
-        "db.t3.medium": 0.068,
-        "db.t3.large": 0.136,
-        "db.t3.xlarge": 0.272,
-        "db.t3.2xlarge": 0.544,
-        "db.m5.large": 0.192,
-        "db.m5.xlarge": 0.384,
-        "db.m5.2xlarge": 0.768,
-        "db.m5.4xlarge": 1.536,
-        "db.r5.large": 0.24,
-        "db.r5.xlarge": 0.48,
-        "db.r5.2xlarge": 0.96,
-        "db.r5.4xlarge": 1.92,
-    }
-    json_path = _REFERENCE_DIR / "rds-pricing.json"
-    try:
-        with json_path.open(encoding="utf-8") as fh:
-            data = json.load(fh)
-        pricing: dict[str, float] = {}
-        for instance_class, info in data.get("records", {}).items():
-            monthly = (
-                info.get("pricing", {})
-                .get("us-east-1", {})
-                .get("mysql_on_demand_monthly_usd")
-            )
-            if monthly is not None:
-                pricing[instance_class] = round(monthly / 730, 6)
-        if pricing:
-            return pricing
-        logging.getLogger(__name__).warning(
-            "No RDS pricing extracted from rds-pricing.json — using built-in defaults"
-        )
-    except FileNotFoundError:
-        logging.getLogger(__name__).warning(
-            "rds-pricing.json not found — using built-in defaults"
-        )
-    except Exception as exc:  # noqa: BLE001
-        logging.getLogger(__name__).warning(
-            "Error reading rds-pricing.json: %s — using built-in defaults", exc
-        )
-    return _defaults
-
-
 # =============================================================================
 # EXCEL SIZE ESTIMATION
 # =============================================================================
@@ -5134,79 +5082,6 @@ def _estimate_excel_size(df) -> int:
 # =============================================================================
 # COST ESTIMATION UTILITIES
 # =============================================================================
-
-
-def estimate_rds_monthly_cost(
-    instance_class: str,
-    engine: str,
-    storage_gb: int,
-    storage_type: str = "gp2",
-    multi_az: bool = False,
-) -> dict[str, Any]:
-    """
-    Estimate monthly cost for RDS database instance.
-
-    NOTE: All pricing figures are based on us-east-1 (N. Virginia) On-Demand rates.
-    Actual costs will differ in other regions and under Reserved or Savings Plan pricing.
-    For accurate pricing, consult AWS Pricing Calculator or AWS Cost Explorer.
-
-    Args:
-        instance_class: RDS instance class (e.g., 'db.t3.micro')
-        engine: Database engine (e.g., 'mysql', 'postgres', 'oracle')
-        storage_gb: Allocated storage in GB
-        storage_type: Storage type ('gp2', 'gp3', 'io1')
-        multi_az: Whether Multi-AZ deployment is enabled
-
-    Returns:
-        dict: Cost breakdown with instance, storage, and total costs
-
-    Example:
-        >>> cost = estimate_rds_monthly_cost('db.t3.micro', 'mysql', 20)
-        >>> print(f"Estimated monthly cost: ${cost['total']:.2f}")
-
-    Note:
-        - Uses approximate pricing for us-east-1 region
-        - Does not include data transfer, backups, or other charges
-        - Multi-AZ deployments approximately double instance costs
-    """
-    instance_pricing = _load_rds_instance_pricing()
-
-    # Storage pricing per GB/month
-    _storage_defaults: dict[str, float] = {
-        "gp2": 0.115,
-        "gp3": 0.08,
-        "io1": 0.125,
-        "magnetic": 0.10,
-    }
-    storage_pricing = _load_pricing_json("rds-storage-pricing.json", _storage_defaults)
-
-    # Get instance cost
-    hourly_instance_cost = instance_pricing.get(instance_class, 0.10)
-    monthly_instance_cost = hourly_instance_cost * 730  # 730 hours per month
-
-    # Apply Multi-AZ multiplier (approximately 2x for instance)
-    if multi_az:
-        monthly_instance_cost *= 2
-
-    # Get storage cost
-    storage_price_per_gb = storage_pricing.get(storage_type, 0.115)
-    monthly_storage_cost = storage_gb * storage_price_per_gb
-
-    # Calculate total
-    total_monthly_cost = monthly_instance_cost + monthly_storage_cost
-
-    result = {
-        "instance_cost": round(monthly_instance_cost, 2),
-        "storage_cost": round(monthly_storage_cost, 2),
-        "total": round(total_monthly_cost, 2),
-        "multi_az_enabled": multi_az,
-        "note": "Approximate estimate - see AWS Pricing Calculator for accurate costs",
-    }
-
-    logging.getLogger(__name__).debug(
-        "RDS cost estimate for %s: $%.2f/month", instance_class, result["total"]
-    )
-    return result
 
 
 def estimate_s3_monthly_cost(

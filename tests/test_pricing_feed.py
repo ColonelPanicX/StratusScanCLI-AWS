@@ -443,3 +443,118 @@ def _ec2_row(
         "Memory": memory,
         "Processor Architecture": "64-bit",
     }
+
+
+# =============================================================================
+# RDS extractor and bundled snapshot (Issue #304)
+# =============================================================================
+
+RDS_REFERENCE_FILE = Path(__file__).parent.parent / "reference" / "rds-pricing.json"
+
+
+def _rds_row(
+    instance_class: str = "db.m5.large",
+    engine: str = "SQL Server",
+    edition: str = "Standard",
+    license_model: str = "License included",
+    deployment: str = "Single-AZ",
+    price: str = "1.0",
+    usage_type: str = "InstanceUsage:db.m5.large",
+    **overrides: str,
+) -> dict:
+    row = {
+        "Product Family": "Database Instance",
+        "TermType": "OnDemand",
+        "Unit": "Hrs",
+        "Location Type": "AWS Region",
+        "Deployment Model": "",
+        "Extended Support Pricing Year": "",
+        "Instance Type": instance_class,
+        "Database Engine": engine,
+        "Database Edition": edition,
+        "License Model": license_model,
+        "Deployment Option": deployment,
+        "PricePerUnit": price,
+        "usageType": usage_type,
+        "vCPU": "2",
+        "Memory": "8 GiB",
+    }
+    row.update(overrides)
+    return row
+
+
+class TestExtractRdsRecords:
+    def _rates(self, rows):
+        records = pricing_feed.extract_rds_records(iter(rows), "us-east-1", {})
+        return records["db.m5.large"]["pricing"]["us-east-1"]["rates"]
+
+    def test_editions_and_deployments_get_separate_keys(self):
+        rows = [
+            _rds_row(edition="Standard", price="1.0"),
+            _rds_row(edition="Enterprise", price="3.0"),
+            _rds_row(edition="Standard", deployment="Multi-AZ", price="2.1"),
+        ]
+        rates = self._rates(rows)
+        key = pricing_feed.rds_rate_key
+        assert rates[key("SQL Server", "Standard", "License included", "Single-AZ")] == 730.0
+        assert rates[key("SQL Server", "Enterprise", "License included", "Single-AZ")] == 2190.0
+        # Published Multi-AZ row, not 2 x Single-AZ (1460.0).
+        assert rates[key("SQL Server", "Standard", "License included", "Multi-AZ")] == 1533.0
+
+    def test_other_products_sharing_the_unit_are_excluded(self):
+        rows = [
+            _rds_row(price="1.0"),
+            _rds_row(price="9.0", **{"Location Type": "AWS Outposts"}),
+            _rds_row(price="9.0", **{"Deployment Model": "Custom"}),
+            _rds_row(price="9.0", **{"TermType": "Reserved"}),
+            _rds_row(price="9.0", **{"Extended Support Pricing Year": "1"}),
+            _rds_row(price="9.0", usage_type="InstanceUsageIOOptimized:db.m5.large"),
+            _rds_row(price="0", edition="Web"),
+        ]
+        rates = self._rates(rows)
+        assert list(rates.values()) == [730.0]
+
+    def test_unused_box_rows_do_not_add_a_second_value(self):
+        rows = [_rds_row(price="1.0"), _rds_row(price="1.0", usage_type="UnusedBox:db.m5.large")]
+        assert list(self._rates(rows).values()) == [730.0]
+
+
+class TestBundledRdsSnapshot:
+    @pytest.fixture(scope="class")
+    def rds(self) -> dict:
+        with RDS_REFERENCE_FILE.open(encoding="utf-8") as handle:
+            return json.load(handle)
+
+    def test_generated_from_the_feed(self, rds):
+        provenance = rds["provenance"]
+        assert provenance["offer_code"] == "AmazonRDS"
+        assert provenance["method"] == "aws-price-list-bulk-api"
+        assert provenance["derived_values"] == "none"
+        assert str(provenance["feed_version"]).isdigit()
+        assert provenance["generator"] == "tools/refresh_pricing.py"
+
+    def test_both_partitions_are_pulled_separately(self, rds):
+        assert rds["provenance"]["regions"] == ["us-east-1", "us-gov-west-1"]
+        assert set(rds["provenance"]["feed_versions_by_region"]) == {"us-east-1", "us-gov-west-1"}
+
+    def test_sql_server_enterprise_is_not_standard(self, rds):
+        key = pricing_feed.rds_rate_key
+        rates = rds["records"]["db.r5.xlarge"]["pricing"]["us-east-1"]["rates"]
+        standard = rates[key("SQL Server", "Standard", "License included", "Single-AZ")]
+        enterprise = rates[key("SQL Server", "Enterprise", "License included", "Single-AZ")]
+        assert enterprise > standard
+
+    def test_multi_az_rate_is_a_published_row(self, rds):
+        key = pricing_feed.rds_rate_key
+        for record in rds["records"].values():
+            rates = (record["pricing"].get("us-east-1") or {}).get("rates") or {}
+            single = rates.get(key("MySQL", "", "No license required", "Single-AZ"))
+            multi = rates.get(key("MySQL", "", "No license required", "Multi-AZ"))
+            if single and multi:
+                return
+        pytest.fail("no instance class carries both a Single-AZ and a Multi-AZ MySQL rate")
+
+    def test_no_legacy_flat_fields_remain(self, rds):
+        for record in rds["records"].values():
+            for block in record["pricing"].values():
+                assert set(block) == {"rates"}

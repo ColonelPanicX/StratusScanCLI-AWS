@@ -508,12 +508,139 @@ def extract_ec2_records(
     return records
 
 
+# =============================================================================
+# RDS EXTRACTOR
+# =============================================================================
+
+#: On-demand RDS instance-hour SKU dimensions, verified against the live
+#: ``AmazonRDS`` us-east-1 and us-gov-west-1 CSV headers (feed 20261210180110).
+#: Each one excludes a product that shares the instance-hour unit but is not the
+#: rate for a standard RDS instance:
+#:
+#: - ``Location Type``: Outposts rows are a different product at different rates.
+#: - ``Deployment Model`` empty: ``Custom`` marks RDS Custom, a separate product
+#:   whose rows share engine/edition/license text with the standard ones but
+#:   carry different prices (db.m5.12xlarge Oracle EE Single-AZ: $4.104 BYOL vs
+#:   $4.925 RDS Custom).
+#: - ``Extended Support Pricing Year`` empty: Extended Support is billed
+#:   separately and must not be mistaken for the instance rate.
+RDS_ONDEMAND_FILTERS: dict[str, str] = {
+    "Product Family": "Database Instance",
+    "TermType": "OnDemand",
+    "Unit": "Hrs",
+    "Location Type": "AWS Region",
+    "Deployment Model": "",
+    "Extended Support Pricing Year": "",
+}
+
+#: Joins the four feed dimensions into one rate key. The values are the feed's
+#: own strings, never normalised, so a key is always traceable to a feed row.
+RDS_KEY_SEP = "|"
+
+
+def rds_rate_key(engine: str, edition: str, license_model: str, deployment: str) -> str:
+    """
+    Build the rate key for one RDS product from the feed's four dimensions.
+
+    ``engine``/``edition``/``license_model``/``deployment`` are the feed's
+    ``Database Engine``, ``Database Edition``, ``License Model`` and
+    ``Deployment Option`` columns. ``edition`` is the empty string for engines
+    the feed does not split by edition (MySQL, PostgreSQL, MariaDB, Aurora).
+    """
+    return RDS_KEY_SEP.join((engine, edition, license_model, deployment))
+
+
+def extract_rds_records(
+    rows: Iterator[dict[str, str]], region_key: str, records: dict[str, dict[str, Any]]
+) -> dict[str, dict[str, Any]]:
+    """
+    Fold one Region's ``AmazonRDS`` feed rows into the ``reference/rds-pricing.json`` shape.
+
+    Shape: ``records[instance_class]['pricing'][region_key]['rates'][rate_key]``
+    is the on-demand monthly USD rate, where ``rate_key`` comes from
+    :func:`rds_rate_key`. Every combination of engine, edition, license model
+    and deployment option is its own key, so nothing is substituted across
+    editions or between Single-AZ and Multi-AZ: Multi-AZ is the published
+    Multi-AZ row, never a multiple of the Single-AZ row.
+
+    Two row classes that share a key are deliberately not stored:
+
+    - ``UnusedBox:`` usage types repeat the ``InstanceUsage:`` price for the
+      same SKU, so they add nothing.
+    - ``InstanceUsageIOOptimized`` (Aurora I/O-Optimized) is a different rate
+      for the same engine; folding it under the standard key would be exactly
+      the cross-product substitution this module forbids. It is left out, so an
+      I/O-Optimized Aurora instance has no row and prices as N/A.
+
+    Args:
+        rows: Row iterator from :func:`iter_feed_rows`.
+        region_key: Region key to write under ``record['pricing']``.
+        records: Accumulator, so several Regions fold into one record set.
+
+    Returns:
+        The same ``records`` dict, mutated in place.
+    """
+    for row in rows:
+        instance_class = row.get("Instance Type")
+        if not instance_class:
+            continue
+        if not _matches(row, RDS_ONDEMAND_FILTERS):
+            continue
+
+        usage_type = row.get("usageType") or ""
+        if "UnusedBox" in usage_type or "IOOptimized" in usage_type:
+            continue
+
+        engine = row.get("Database Engine") or ""
+        deployment = row.get("Deployment Option") or ""
+        license_model = row.get("License Model") or ""
+        if not (engine and deployment and license_model):
+            continue
+
+        hourly = _parse_price(row.get("PricePerUnit"))
+        if hourly is None or hourly <= 0:
+            # A free database instance does not exist; a zero is a placeholder
+            # and would report an expensive instance as costing nothing.
+            continue
+
+        record = records.setdefault(
+            instance_class, {"vcpu": None, "memory_gib": None, "pricing": {}}
+        )
+        if record["vcpu"] is None:
+            record["vcpu"] = _parse_vcpu(row.get("vCPU"))
+        if record["memory_gib"] is None:
+            record["memory_gib"] = _parse_memory_gib(row.get("Memory"))
+
+        rates = record["pricing"].setdefault(region_key, {"rates": {}})["rates"]
+        key = rds_rate_key(engine, row.get("Database Edition") or "", license_model, deployment)
+        monthly = round(hourly * HOURS_PER_MONTH, 2)
+
+        existing = rates.get(key)
+        if existing is None:
+            rates[key] = monthly
+        elif existing != monthly:
+            # Filters did not pin a single SKU. Keep the first, but say so:
+            # "last row wins" is how a wrong rate hides.
+            _LOG.warning(
+                "Ambiguous RDS rate for %s %s in %s: keeping %s, also saw %s (operation=%s)",
+                instance_class,
+                key,
+                region_key,
+                existing,
+                monthly,
+                row.get("operation"),
+            )
+
+    return records
+
+
 #: Offer code -> (reference filename, extractor). Only offers listed here can
 #: be fetched live. The other reference files still carry hand-entered data and
 #: are regenerated under their own issues (see audit sections 3.1-3.3); serving
 #: them from this module would imply a provenance they do not have.
 EXTRACTORS: dict[str, tuple[str, Callable[..., dict[str, Any]]]] = {
     "AmazonEC2": ("ec2-pricing.json", extract_ec2_records),
+    "AmazonRDS": ("rds-pricing.json", extract_rds_records),
 }
 
 #: Regions pulled for each offer: commercial and GovCloud, each from its own
@@ -521,6 +648,21 @@ EXTRACTORS: dict[str, tuple[str, Callable[..., dict[str, Any]]]] = {
 #: GovCloud block is the accurate half of the current file precisely because
 #: whoever built it pulled it separately.
 FEED_REGIONS = ("us-east-1", "us-gov-west-1")
+
+
+def _sku_filter_provenance(offer_code: str) -> dict[str, Any]:
+    """The SKU filters an offer's extractor applies, recorded in the snapshot."""
+    if offer_code == "AmazonRDS":
+        return {
+            "on_demand": dict(RDS_ONDEMAND_FILTERS),
+            "excluded_usage_types": ["UnusedBox", "IOOptimized"],
+            "rate_key": "Database Engine|Database Edition|License Model|Deployment Option",
+        }
+    return {
+        "on_demand": dict(EC2_ONDEMAND_FILTERS),
+        "reserved_1yr": dict(EC2_RESERVED_FILTERS),
+        "operating_systems": list(_EC2_OPERATING_SYSTEMS),
+    }
 
 
 def build_snapshot(
@@ -604,11 +746,7 @@ def build_snapshot(
             "retrieved_at": _utc_now_iso(),
             "regions": list(regions),
             "feed_bytes_by_region": sizes,
-            "sku_filters": {
-                "on_demand": dict(EC2_ONDEMAND_FILTERS),
-                "reserved_1yr": dict(EC2_RESERVED_FILTERS),
-                "operating_systems": list(_EC2_OPERATING_SYSTEMS),
-            },
+            "sku_filters": _sku_filter_provenance(offer_code),
             "hours_per_month": HOURS_PER_MONTH,
             "generator": "tools/refresh_pricing.py",
             "derived_values": "none",

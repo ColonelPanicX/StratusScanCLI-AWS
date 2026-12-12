@@ -26,6 +26,10 @@ The feed needs no credentials and no IAM grant.
 Usage:
     python tools/refresh_pricing.py --offer AmazonEC2 --dry-run
     python tools/refresh_pricing.py --offer AmazonEC2 --write
+    python tools/refresh_pricing.py --offer AmazonRDS --write
+
+AmazonRDS is small by comparison: the us-east-1 and us-gov-west-1 CSVs are
+about 20 MB and 7.6 MB.
 
 Expect a few minutes and roughly 500 MB of download for AmazonEC2: the feed
 host serves no compression, and the us-east-1 and us-gov-west-1 CSVs are
@@ -71,6 +75,44 @@ def _region_rate(record: dict[str, Any], region: str, field: str) -> Any:
     return (record.get("pricing") or {}).get(region, {}).get(field)
 
 
+def _rds_rates(record: dict[str, Any], region: str) -> dict[str, Any]:
+    """Rate map for one instance class and Region, tolerating the pre-3.0 file shape."""
+    block = (record.get("pricing") or {}).get(region) or {}
+    rates = block.get("rates")
+    return rates if isinstance(rates, dict) else {}
+
+
+def _rds_rate_diff(
+    old_records: dict[str, Any], new_records: dict[str, Any], regions: list[str]
+) -> list[str]:
+    """Per-Region diff of RDS rate keys. The old file's shape has no ``rates``, so all read as new."""
+    lines: list[str] = []
+    for region in regions:
+        same = changed = filled = cleared = 0
+        worst: list[tuple[float, str, Any, Any]] = []
+        for key in sorted(set(old_records) | set(new_records)):
+            before_map = _rds_rates(old_records.get(key, {}), region)
+            after_map = _rds_rates(new_records.get(key, {}), region)
+            for rate_key in set(before_map) | set(after_map):
+                before, after = before_map.get(rate_key), after_map.get(rate_key)
+                if before == after:
+                    same += 1
+                elif before is None:
+                    filled += 1
+                elif after is None:
+                    cleared += 1
+                else:
+                    changed += 1
+                    worst.append((abs(after - before), f"{key} {rate_key}", before, after))
+        lines.append(
+            f"{region} rds rates: unchanged={same} changed={changed} "
+            f"newly-priced={filled} now-null={cleared}"
+        )
+        for delta, label, before, after in sorted(worst, reverse=True)[:5]:
+            lines.append(f"    {label}: {before} -> {after}  (delta {delta:+.2f})")
+    return lines
+
+
 def diff_summary(old: dict[str, Any], new: dict[str, Any]) -> list[str]:
     """
     Compare an existing snapshot against a freshly generated one.
@@ -92,7 +134,14 @@ def diff_summary(old: dict[str, Any], new: dict[str, Any]) -> list[str]:
     if old_keys - new_keys:
         lines.append("  - " + ", ".join(sorted(old_keys - new_keys)[:12]))
 
-    for region in new.get("provenance", {}).get("regions", []):
+    if new.get("provenance", {}).get("offer_code") == "AmazonRDS":
+        lines.extend(_rds_rate_diff(old_records, new_records, new["provenance"]["regions"]))
+
+    ec2_regions = (
+        [] if new.get("provenance", {}).get("offer_code") == "AmazonRDS"
+        else new.get("provenance", {}).get("regions", [])
+    )
+    for region in ec2_regions:
         for field in (
             "linux_on_demand_monthly_usd",
             "windows_on_demand_monthly_usd",

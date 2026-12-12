@@ -24,7 +24,6 @@ Phase 4B Update:
 
 import datetime
 import json
-import re
 import sys
 import time
 from pathlib import Path
@@ -51,6 +50,8 @@ except ImportError:
     except ImportError:
         print("ERROR: Could not import the utils module. Make sure utils.py is in the StratusScan directory.")
         sys.exit(1)
+import pricing_feed  # noqa: E402  (repo root is on sys.path once utils has imported)
+
 args = utils.parse_script_args("Export RDS instances and clusters to Excel")
 
 # Dependency checking handled by utils.ensure_dependencies()
@@ -153,48 +154,54 @@ def get_subnet_ids(subnet_group):
 
 def load_rds_pricing_data(region='us-east-1'):
     """
-    Load RDS pricing data from the reference JSON file.
-    Selects the correct pricing block based on the region's partition.
+    Load RDS instance-hour rates and their provenance for the region's partition.
+
+    Rates come from AWS's Price List Bulk feed via ``utils.get_pricing_data``:
+    fetched live when reachable, replayed from the version-keyed cache, or read
+    from the bundled ``reference/rds-pricing.json`` that
+    ``tools/refresh_pricing.py`` generated from the same feed. One code path, so
+    the fallback cannot drift from the live data.
+
+    The block is selected by partition (``us-east-1`` for commercial,
+    ``us-gov-west-1`` for GovCloud), each pulled from its own feed. A class with
+    no row in the partition's block gets no entry: it is never filled from the
+    other partition.
 
     Args:
-        region (str): AWS region being scanned, used to detect partition and
-                      select the appropriate pricing block (us-east-1 for
-                      commercial, us-gov-west-1 for GovCloud).
+        region (str): AWS region being scanned, used to detect the partition.
 
     Returns:
-        dict: {instance_type: {engine_key: float|None, ...}}
+        tuple: ``(pricing_data, provenance, pricing_region)`` where pricing_data
+        is ``{instance_class: {rate_key: monthly_usd}}``. ``rate_key`` is built
+        by ``pricing_feed.rds_rate_key`` from engine, edition, license model and
+        deployment option.
     """
     pricing_data = {}
-    try:
-        script_dir = Path(__file__).parent.absolute()
-        pricing_file = script_dir.parent / 'reference' / 'rds-pricing.json'
+    partition = utils.detect_partition(region)
+    pricing_region = 'us-gov-west-1' if partition == 'aws-us-gov' else 'us-east-1'
 
-        if not pricing_file.exists():
-            utils.log_warning(f"RDS pricing file not found at {pricing_file}")
-            return pricing_data
-
-        with open(pricing_file, encoding='utf-8') as f:
-            json_data = json.load(f)
-
-        partition = utils.detect_partition(region)
-        pricing_region = 'us-gov-west-1' if partition == 'aws-us-gov' else 'us-east-1'
-
-        for instance_type, data in json_data.get('records', {}).items():
-            regional = (
-                data.get('pricing', {}).get(pricing_region)
-                or {}  # no feed row for this partition -> null, never a us-east-1 stand-in
-            )
-            pricing_data[instance_type] = regional
-
-        utils.log_info(
-            f"Loaded RDS pricing data for {len(pricing_data)} instance types "
-            f"({pricing_region} pricing)"
+    records, provenance = utils.get_pricing_data('AmazonRDS')
+    if not records:
+        utils.log_warning(
+            "No RDS pricing records available "
+            f"({provenance.get('fallback_reason', 'unknown reason')}) - "
+            "cost columns will read N/A"
         )
-        return pricing_data
+        return pricing_data, provenance, pricing_region
 
+    try:
+        for instance_class, data in records.items():
+            rates = (data.get('pricing', {}).get(pricing_region) or {}).get('rates')
+            if rates:  # no feed row for this partition -> no entry, never a us-east-1 stand-in
+                pricing_data[instance_class] = rates
+        utils.log_info(
+            f"Loaded RDS pricing data for {len(pricing_data)} instance classes "
+            f"({pricing_region} pricing; {utils.pricing_provenance_note(provenance)})"
+        )
     except Exception as e:
         utils.log_warning(f"Error loading RDS pricing data: {e}")
-        return pricing_data
+        pricing_data = {}
+    return pricing_data, provenance, pricing_region
 
 def load_storage_pricing_data():
     """
@@ -222,67 +229,115 @@ def load_storage_pricing_data():
         utils.log_warning(f"Error loading storage pricing data: {e}")
         return storage_pricing
 
-def parse_price(price_str):
+# API ``Engine`` -> the feed's (Database Engine, Database Edition, license).
+# The license is either a fixed feed string (the engine has one license model)
+# or a dict mapping the API ``LicenseModel`` to the feed's ``License Model``.
+# Engines absent from this table are exported as N/A, never mapped to a
+# "closest" product. Not mapped on purpose: oracle-*-cdb, sqlserver-dev-ee,
+# custom-* (RDS Custom is a separate product), db2-ce is mapped, neptune/docdb
+# are not RDS instance-hour SKUs.
+_NO_LICENSE = 'No license required'
+RDS_ENGINE_PRODUCTS = {
+    'mysql': ('MySQL', '', _NO_LICENSE),
+    'postgres': ('PostgreSQL', '', _NO_LICENSE),
+    'mariadb': ('MariaDB', '', _NO_LICENSE),
+    'aurora-mysql': ('Aurora MySQL', '', _NO_LICENSE),
+    'aurora-postgresql': ('Aurora PostgreSQL', '', _NO_LICENSE),
+    'oracle-ee': ('Oracle', 'Enterprise', 'Bring your own license'),
+    'oracle-se2': ('Oracle', 'Standard Two', {
+        'license-included': 'License included',
+        'bring-your-own-license': 'Bring your own license',
+    }),
+    'sqlserver-ee': ('SQL Server', 'Enterprise', {
+        'license-included': 'License included',
+        'bring-your-own-media': 'Bring your own media',
+    }),
+    'sqlserver-se': ('SQL Server', 'Standard', {
+        'license-included': 'License included',
+        'bring-your-own-media': 'Bring your own media',
+    }),
+    'sqlserver-web': ('SQL Server', 'Web', {
+        'license-included': 'License included',
+        'bring-your-own-media': 'Bring your own media',
+    }),
+    'sqlserver-ex': ('SQL Server', 'Express', {
+        'license-included': 'License included',
+        'bring-your-own-media': 'Bring your own media',
+    }),
+    'db2-ce': ('Db2', 'Community', {'bring-your-own-license': 'Bring your own license'}),
+    'db2-se': ('Db2', 'Standard', {
+        'bring-your-own-license': 'Bring your own license',
+        'marketplace-license': 'Marketplace',
+    }),
+    'db2-ae': ('Db2', 'Advanced', {
+        'bring-your-own-license': 'Bring your own license',
+        'marketplace-license': 'Marketplace',
+    }),
+}
+
+
+def calculate_rds_monthly_cost(instance_type, engine, pricing_data, license_model=None,
+                               multi_az='N/A', cluster_member=False, aurora_io_optimized=False):
     """
-    Parse price string and return float value
+    Look up the on-demand monthly rate for one RDS instance.
+
+    The rate is the feed row for exactly this instance class, engine, edition,
+    license model and deployment option. Nothing is substituted: SQL Server
+    Enterprise is not priced as Standard, Multi-AZ is the published Multi-AZ
+    row rather than a multiple of Single-AZ, and a GovCloud class with no
+    GovCloud row has no rate (``pricing_data`` only ever holds one partition).
 
     Args:
-        price_str (str): Price string like "$157.826" or "unavailable"
+        instance_type (str): DB instance class (e.g., 'db.m5.large').
+        engine (str): API ``Engine`` value (e.g., 'postgres', 'sqlserver-ee').
+        pricing_data (dict): ``{instance_class: {rate_key: monthly_usd}}``.
+        license_model (str | None): API ``LicenseModel`` of the instance.
+        multi_az (str): 'Yes', 'No' or 'N/A', from ``get_deployment_fields``.
+        cluster_member (bool): Instance belongs to a DB cluster.
+        aurora_io_optimized (bool): Aurora cluster uses I/O-Optimized storage.
 
     Returns:
-        float or None: Parsed price or None if unavailable
+        tuple: ``(cost, reason)``. ``cost`` is a float, or 'N/A' with ``reason``
+        explaining why no rate applies (empty string when priced).
     """
-    if not price_str or price_str.lower() in ['unavailable', 'n/a', '']:
-        return None
+    engine_key = str(engine).lower()
+    product = RDS_ENGINE_PRODUCTS.get(engine_key)
+    if product is None:
+        return 'N/A', f"no rate for engine '{engine}' (not mapped to a feed product)"
+    feed_engine, edition, license_spec = product
 
-    # Remove currency symbols, commas, and spaces
-    cleaned = re.sub(r'[$,\s]', '', price_str)
-
-    try:
-        return float(cleaned)
-    except ValueError:
-        return None
-
-def calculate_rds_monthly_cost(instance_type, engine, pricing_data):
-    """
-    Calculate monthly cost for an RDS instance based on instance type and engine.
-
-    Args:
-        instance_type (str): RDS instance type (e.g., 'db.m5.large')
-        engine (str): Database engine (e.g., 'postgres', 'mysql', 'sqlserver-se')
-        pricing_data (dict): RDS pricing data dictionary
-
-    Returns:
-        float or str: Monthly cost or 'N/A'
-    """
-    if instance_type not in pricing_data:
-        return 'N/A'
-
-    instance_pricing = pricing_data[instance_type]
-    engine_lower = engine.lower()
-    price_key = None
-
-    if 'aurora-postgresql' in engine_lower or 'aurora-mysql' in engine_lower:
-        price_key = 'aurora_on_demand_monthly_usd'
-    elif 'postgres' in engine_lower:
-        price_key = 'postgresql_on_demand_monthly_usd'
-    elif 'mariadb' in engine_lower:
-        price_key = 'mariadb_on_demand_monthly_usd'
-    elif 'mysql' in engine_lower:
-        price_key = 'mysql_on_demand_monthly_usd'
-    elif 'sqlserver-ex' in engine_lower:
-        price_key = 'sqlserver_ex_on_demand_monthly_usd'
-    elif 'sqlserver' in engine_lower:
-        # Web, Standard, and Enterprise all map to sqlserver_std — best available
-        # approximation from MCP data; SQL Server EE pricing is not separately available
-        price_key = 'sqlserver_std_on_demand_monthly_usd'
-    elif 'oracle' in engine_lower:
-        price_key = 'oracle_on_demand_monthly_usd'
+    if isinstance(license_spec, dict):
+        license_feed = license_spec.get(str(license_model).lower())
+        if license_feed is None:
+            return 'N/A', f"no rate for license model '{license_model}' on {engine}"
     else:
-        return 'N/A'
+        license_feed = license_spec
 
-    price = instance_pricing.get(price_key)
-    return price if price is not None else 'N/A'
+    if engine_key.startswith('aurora-'):
+        if aurora_io_optimized:
+            return 'N/A', "Aurora I/O-Optimized instance rate is not bundled"
+        # The feed publishes Aurora instance rates as Single-AZ only; Aurora
+        # availability comes from additional instances, each billed on its own.
+        deployment = 'Single-AZ'
+    elif cluster_member:
+        return 'N/A', "Multi-AZ DB cluster instance rate is not bundled"
+    elif multi_az == 'Yes':
+        deployment = 'Multi-AZ'
+    elif multi_az == 'No':
+        deployment = 'Single-AZ'
+    else:
+        return 'N/A', "Multi-AZ setting unknown, so the deployment option cannot be priced"
+
+    rates = pricing_data.get(instance_type)
+    if not rates:
+        return 'N/A', f"no {instance_type} rate in the price feed for this partition"
+
+    rate_key = pricing_feed.rds_rate_key(feed_engine, edition, license_feed, deployment)
+    price = rates.get(rate_key)
+    if price is None:
+        label = ' '.join(p for p in (feed_engine, edition, license_feed, deployment) if p)
+        return 'N/A', f"no feed rate for {instance_type} {label}"
+    return price, ''
 
 def calculate_rds_storage_cost(storage_size, storage_type, storage_pricing):
     """
@@ -387,7 +442,8 @@ def _build_instance_data(instance, region, rds_client, pricing_data, storage_pri
         rds_client: Boto3 RDS client (for cluster-role and SG/VPC lookups).
         pricing_data (dict): RDS instance pricing data.
         storage_pricing (dict): EBS/storage pricing data.
-        cost_note (str): Partition-aware cost estimate note.
+        cost_note (str): Cost estimate note naming the rate source; the reason is
+            appended per row when a rate is N/A.
 
     Returns:
         dict: The assembled instance row.
@@ -478,19 +534,34 @@ def _build_instance_data(instance, region, rds_client, pricing_data, storage_pri
     storage_type = instance.get('StorageType', 'N/A')
 
     # Calculate monthly cost
-    monthly_cost = calculate_rds_monthly_cost(instance_class, engine, pricing_data)
+    storage_mode = (cluster or {}).get('StorageType') or instance.get('StorageType')
+    monthly_cost, cost_reason = calculate_rds_monthly_cost(
+        instance_class,
+        engine,
+        pricing_data,
+        license_model=instance.get('LicenseModel'),
+        multi_az=multi_az,
+        cluster_member=db_cluster_id != 'N/A',
+        aurora_io_optimized=storage_mode == 'aurora-iopt1',
+    )
+    row_cost_note = f"{cost_note}; {cost_reason}" if cost_reason else cost_note
 
     # Calculate storage cost
     storage_cost = calculate_rds_storage_cost(allocated_storage, storage_type, storage_pricing)
 
     # Calculate total monthly cost
+    # A total is only meaningful when both parts are known; a one-sided sum would
+    # read as complete.
     total_monthly_cost = 'N/A'
     if monthly_cost != 'N/A' and storage_cost != 'N/A':
         total_monthly_cost = round(float(monthly_cost) + float(storage_cost), 2)
-    elif monthly_cost != 'N/A':
-        total_monthly_cost = float(monthly_cost)
-    elif storage_cost != 'N/A':
-        total_monthly_cost = float(storage_cost)
+    else:
+        missing = []
+        if monthly_cost == 'N/A':
+            missing.append('instance rate')
+        if storage_cost == 'N/A':
+            missing.append('storage rate')
+        row_cost_note = f"{row_cost_note}; total N/A: {' and '.join(missing)} unavailable"
 
     return {
         'DB Identifier': instance_id,
@@ -507,7 +578,7 @@ def _build_instance_data(instance, region, rds_client, pricing_data, storage_pri
         'Monthly Cost (On-Demand)': monthly_cost,
         'Monthly Storage Cost': storage_cost,
         'Total Monthly Cost': total_monthly_cost,
-        'Cost Note': cost_note,
+        'Cost Note': row_cost_note,
         'Storage Type': storage_type,
         'Storage (GB)': allocated_storage,
         'Provisioned IOPS': instance.get('Iops', 'N/A'),
@@ -553,14 +624,12 @@ def get_rds_instances(region):
     rds_instances = []
 
     # Load pricing data
-    pricing_data = load_rds_pricing_data(region)
+    pricing_data, pricing_provenance, pricing_region = load_rds_pricing_data(region)
     storage_pricing = load_storage_pricing_data()
 
-    _partition = utils.detect_partition(region)
     cost_note = (
-        "Estimate (us-gov-west-1 pricing)"
-        if _partition == 'aws-us-gov'
-        else "Estimate (us-east-1 pricing)"
+        f"Estimate ({pricing_region} pricing; "
+        f"{utils.pricing_provenance_note(pricing_provenance)})"
     )
 
     # Create RDS client for the specified AWS region

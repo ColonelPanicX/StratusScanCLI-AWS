@@ -14,7 +14,6 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 from utils import (
     _estimate_excel_size,
     calculate_nat_gateway_monthly_cost,
-    estimate_rds_monthly_cost,
     estimate_s3_monthly_cost,
     generate_cost_optimization_recommendations,
 )
@@ -61,39 +60,6 @@ class TestEstimateExcelSize:
         df = _FakeDf(7, 3)
         result = _estimate_excel_size(df)
         assert isinstance(result, int)
-
-
-# ---------------------------------------------------------------------------
-# estimate_rds_monthly_cost
-# ---------------------------------------------------------------------------
-
-
-class TestEstimateRdsMonthlyCost:
-    def test_known_instance_class(self):
-        result = estimate_rds_monthly_cost("db.t3.micro", "mysql", 20)
-        assert result["total"] > 0
-        assert result["instance_cost"] > 0
-        assert result["storage_cost"] > 0
-
-    def test_multi_az_doubles_instance_cost(self):
-        single = estimate_rds_monthly_cost("db.t3.medium", "postgres", 100, multi_az=False)
-        multi = estimate_rds_monthly_cost("db.t3.medium", "postgres", 100, multi_az=True)
-        assert pytest.approx(multi["instance_cost"], rel=1e-3) == single["instance_cost"] * 2
-
-    def test_unknown_instance_class_uses_fallback(self):
-        result = estimate_rds_monthly_cost("db.x9.unknown", "mysql", 50)
-        # Fallback hourly rate is 0.10 → monthly ~73.00
-        assert result["instance_cost"] == pytest.approx(0.10 * 730, rel=1e-3)
-
-    def test_gp3_cheaper_than_gp2_for_same_storage(self):
-        gp2 = estimate_rds_monthly_cost("db.t3.micro", "mysql", 100, storage_type="gp2")
-        gp3 = estimate_rds_monthly_cost("db.t3.micro", "mysql", 100, storage_type="gp3")
-        assert gp3["storage_cost"] < gp2["storage_cost"]
-
-    def test_result_has_required_keys(self):
-        result = estimate_rds_monthly_cost("db.m5.large", "oracle", 500)
-        for key in ("instance_cost", "storage_cost", "total", "multi_az_enabled", "note"):
-            assert key in result
 
 
 # ---------------------------------------------------------------------------
