@@ -1596,6 +1596,7 @@ def _record_run_manifest(
     status: str,
     file_location: Optional[str],
     sheets: Optional[dict[str, int]] = None,
+    denied_regions: Optional[list[str]] = None,
 ) -> None:
     """
     Append one record to the per-run manifest if STRATUSSCAN_RUN_MANIFEST is set.
@@ -1607,9 +1608,11 @@ def _record_run_manifest(
     Args:
         filename: The export filename (basename used as the resource hint).
         rows: Total asset/row count across all sheets.
-        status: "written" or "empty".
+        status: "written", "empty" or "policy_denied".
         file_location: Final delivered location (local path or s3:// URI), or None.
         sheets: Optional per-sheet row counts.
+        denied_regions: Regions skipped because an SCP explicitly denied them
+            (status "policy_denied" records only; see :func:`is_scp_denied_error`).
     """
     manifest_path = os.environ.get("STRATUSSCAN_RUN_MANIFEST", "").strip()
     if not manifest_path:
@@ -1628,6 +1631,8 @@ def _record_run_manifest(
             "file": file_location,
             "sheets": sheets or None,
         }
+        if denied_regions:
+            record["denied_regions"] = sorted(set(denied_regions))
         # Append-only JSONL; concurrent appends are avoided because exporters
         # run sequentially, but a single write() of one line is atomic enough.
         with open(manifest_path, "a", encoding="utf-8") as fh:
@@ -1695,6 +1700,9 @@ RUN_STATUS_OK = "OK"                # exited clean, wrote at least one populated
 RUN_STATUS_EMPTY = "EMPTY"          # exited clean, ran, found 0 assets (no file written)
 RUN_STATUS_NO_OUTPUT = "NO OUTPUT"  # exited clean but saved nothing (e.g. service N/A in partition)
 RUN_STATUS_FAILED = "FAILED"        # non-zero exit / crash / timeout
+# Exited clean, but one or more regions were skipped because an SCP explicitly
+# denied them. Coverage is incomplete by org policy, not by a collection fault.
+RUN_STATUS_PARTIAL = "PARTIAL"
 
 
 def _format_sheets(sheets: Optional[dict[str, int]]) -> str:
@@ -1714,9 +1722,10 @@ def build_run_report_dataframe(
     artifact for an unattended audit.
 
     Each row is one exporter attempted, with a status that distinguishes the
-    four outcomes auditors care about: OK (data found), EMPTY (ran, 0 assets),
+    outcomes auditors care about: OK (data found), EMPTY (ran, 0 assets),
     NO OUTPUT (ran clean but nothing to export — e.g. service not in partition),
-    and FAILED. The asset count is recorded even when no spreadsheet exists,
+    PARTIAL (ran clean, but some regions were explicitly denied by an SCP) and
+    FAILED. The asset count is recorded even when no spreadsheet exists,
     which is precisely what kills the "no EC2 file, did it run?" false positive.
 
     Args:
@@ -1739,11 +1748,20 @@ def build_run_report_dataframe(
     for res in executor_results:
         exporter = res.get("script", "")
         recs = by_exporter.get(exporter, [])
+        # Policy-denial records carry no data; keep them out of the OK/EMPTY logic.
+        denied = sorted({
+            region
+            for r in recs if r.get("status") == "policy_denied"
+            for region in (r.get("denied_regions") or [])
+        })
+        recs = [r for r in recs if r.get("status") != "policy_denied"]
         written = [r for r in recs if r.get("status") == "written"]
         assets = sum(int(r.get("rows") or 0) for r in recs)
 
         if not res.get("success", False):
             status = RUN_STATUS_FAILED
+        elif denied:
+            status = RUN_STATUS_PARTIAL
         elif written:
             status = RUN_STATUS_OK
         elif recs:  # only empty records
@@ -1768,6 +1786,10 @@ def build_run_report_dataframe(
         detail = ""
         if status == RUN_STATUS_FAILED:
             detail = (res.get("error_message") or f"exit code {res.get('return_code')}").strip()
+        elif status == RUN_STATUS_PARTIAL:
+            detail = f"{', '.join(denied)} denied by SCP"
+            if not assets:
+                detail += "; no assets in the allowed regions"
 
         rows.append({
             "Exporter": exporter,
@@ -1865,7 +1887,8 @@ def build_org_summary_dataframe(account_summaries: list[dict[str, Any]]):
     Args:
         account_summaries: list of dicts with keys ``account_id``,
             ``account_name``, ``status`` (ACCOUNT_STATUS_*), ``exporters``,
-            ``ok``, ``empty``, ``no_output``, ``failed``, ``total_assets``,
+            ``ok``, ``empty``, ``no_output``, ``partial`` (optional), ``failed``,
+            ``total_assets``,
             ``report`` (delivered location or ""), and optional ``detail``.
 
     Returns:
@@ -1883,6 +1906,7 @@ def build_org_summary_dataframe(account_summaries: list[dict[str, Any]]):
             "With Data": s.get("ok", 0),
             "Empty": s.get("empty", 0),
             "No Output": s.get("no_output", 0),
+            "Partial": s.get("partial", 0),
             "Failed": s.get("failed", 0),
             "Total Assets": s.get("total_assets", 0),
             "Report": s.get("report", ""),
@@ -1890,7 +1914,7 @@ def build_org_summary_dataframe(account_summaries: list[dict[str, Any]]):
         })
 
     columns = ["Account ID", "Account", "Status", "Exporters", "With Data",
-               "Empty", "No Output", "Failed", "Total Assets", "Report", "Detail"]
+               "Empty", "No Output", "Partial", "Failed", "Total Assets", "Report", "Detail"]
     df = pd.DataFrame(rows, columns=columns)
     if not df.empty:
         df = df.sort_values("Account").reset_index(drop=True)
@@ -3499,6 +3523,84 @@ class ConcurrentScanningError(Exception):
 # ---------------------------------------------------------------------------
 
 
+# ---------------------------------------------------------------------------
+# Policy-denied regions (SCP explicit deny)
+# ---------------------------------------------------------------------------
+#
+# A Control Tower region-deny SCP makes every call into a governed region fail.
+# That is an org-policy boundary, not a collection fault, so the scanner keeps
+# it apart from real failures. Only an EXPLICIT SCP deny qualifies: AWS words it
+# "... is not authorized to perform: <action> with an explicit deny in a service
+# control policy[: <policy ARN>]"
+# (https://docs.aws.amazon.com/IAM/latest/UserGuide/troubleshoot_access-denied.html).
+# A plain AccessDenied (IAM gap, permissions boundary, resource policy, implicit
+# SCP deny, ...) never carries that phrase and stays a real failure.
+
+_SCP_EXPLICIT_DENY_PHRASE = "explicit deny in a service control policy"
+# Lower-cased error codes under which services report an authorization denial.
+_AUTHZ_DENIED_CODES = frozenset({
+    "accessdenied",
+    "accessdeniedexception",
+    "unauthorizedoperation",
+    "client.unauthorizedoperation",
+})
+
+
+def is_scp_denied_error(exc: BaseException) -> bool:
+    """
+    True only when ``exc`` is an authorization denial whose message states an
+    explicit deny in a service control policy.
+
+    Walks ``__cause__`` / ``__context__`` so an exporter that wraps the
+    ClientError in its own exception is still classified correctly. Anything
+    ambiguous (no phrase, no response, encoded EC2 authorization message) is
+    NOT a policy denial and remains a real failure.
+    """
+    seen: set[int] = set()
+    cur: Optional[BaseException] = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        response = getattr(cur, "response", None)
+        if isinstance(response, dict):
+            error = response.get("Error") or {}
+            code = str(error.get("Code", "")).strip().lower()
+            message = " ".join(str(error.get("Message", "")).lower().split())
+            if code in _AUTHZ_DENIED_CODES and _SCP_EXPLICIT_DENY_PHRASE in message:
+                return True
+        cur = cur.__cause__ or cur.__context__
+    return False
+
+
+def _resolve_policy_denials(
+    results: list,
+    failed: list[tuple[str, str]],
+    denied: list[tuple[str, str]],
+) -> list[tuple[str, str]]:
+    """
+    Decide what to do with SCP-denied regions after a scan pass.
+
+    If at least one region was scanned successfully, the denied regions are
+    recorded in the run manifest (so the run report can show PARTIAL) and
+    dropped from the failure list. If NO region succeeded, nothing was actually
+    inspected, so the denials are returned as ordinary failures: an exporter
+    must not report a clean result for an account it could not read at all.
+
+    Returns the failure list the caller should act on.
+    """
+    if not denied:
+        return failed
+    if not results:
+        return failed + [
+            (r, f"denied by SCP (no region could be scanned): {m}") for r, m in denied
+        ]
+    names = sorted({r for r, _ in denied})
+    logging.getLogger(__name__).warning(
+        "Skipped %d region(s) denied by service control policy: %s", len(names), ", ".join(names)
+    )
+    _record_run_manifest("", 0, "policy_denied", None, denied_regions=names)
+    return failed
+
+
 def scan_regions_concurrent(
     regions: list[str],
     scan_function: Callable[[str], Any],
@@ -3535,7 +3637,11 @@ def scan_regions_concurrent(
         - When ``collect_failures`` is True: a ``(results, failed_regions)`` tuple,
           where ``failed_regions`` is a list of ``(region, error_message)`` tuples
           for regions whose scan raised. ``results`` holds only the regions that
-          succeeded.
+          succeeded. Regions that raised an explicit SCP deny
+          (:func:`is_scp_denied_error`) are NOT in ``failed_regions`` as long as
+          at least one other region succeeded: they are logged and recorded in
+          the run manifest, and the run report shows PARTIAL. If no region
+          succeeded they are returned as failures.
 
     Example:
         >>> def collect_region_instances(region):
@@ -3579,6 +3685,7 @@ def scan_regions_concurrent(
 
         results = []
         failed: list[tuple[str, str]] = []
+        denied: list[tuple[str, str]] = []
         completed = 0
         total = len(regions)
         error_count = 0
@@ -3604,6 +3711,11 @@ def scan_regions_concurrent(
                         )
 
                 except Exception as e:
+                    if is_scp_denied_error(e):
+                        # Org policy, not a fault: no retry pressure, no failure.
+                        denied.append((region, str(e)))
+                        completed += 1
+                        continue
                     error_count += 1
                     failed.append((region, str(e)))
                     logging.getLogger(__name__).error("Error scanning region %s: %s", region, e)
@@ -3618,6 +3730,7 @@ def scan_regions_concurrent(
 
                     completed += 1
 
+        failed = _resolve_policy_denials(results, failed, denied)
         return (results, failed) if collect_failures else results
 
     except ConcurrentScanningError:
@@ -3680,6 +3793,7 @@ def _scan_regions_sequential(
 
     results = []
     failed: list[tuple[str, str]] = []
+    denied: list[tuple[str, str]] = []
     total = len(regions)
 
     for i, region in enumerate(regions, 1):
@@ -3691,9 +3805,13 @@ def _scan_regions_sequential(
             results.append(result)
 
         except Exception as e:
+            if is_scp_denied_error(e):
+                denied.append((region, str(e)))
+                continue
             failed.append((region, str(e)))
             logging.getLogger(__name__).error("Error scanning region %s: %s", region, e)
 
+    failed = _resolve_policy_denials(results, failed, denied)
     return (results, failed) if collect_failures else results
 
 

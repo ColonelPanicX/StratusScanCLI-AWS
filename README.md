@@ -197,6 +197,25 @@ When prompted for regions:
 - Enter `all` to scan all opted-in regions for the current partition
 - GovCloud sessions default to `us-gov-west-1` and `us-gov-east-1`
 
+### Region Limits in Control Tower Organizations
+
+Control Tower organizations commonly attach a region-deny service control policy (SCP). Every call into a denied region then fails, and the built-in default regions (`us-east-1`, `us-west-2`, `us-west-1`, `eu-west-1`) include regions such as `us-west-1` and `eu-west-1`. Name the regions your organization allows:
+
+| Where | Setting |
+|---|---|
+| `--regions us-east-1,us-east-2` | Flag on `stratusscan.py` (`--run-all`, `--org-scan`) and on individual exporters |
+| `STRATUSSCAN_REGIONS=us-east-1,us-east-2` | Environment variable, used with `STRATUSSCAN_AUTO_RUN=1`. Without it, an unattended run scans every region |
+| `"default_regions": ["us-east-1", "us-east-2"]` | `config.json` (or `python configure.py`). Used by the interactive "Default Regions" choice |
+
+If you scan a denied region anyway, the run still completes. A region is treated as denied by policy only when AWS reports an **explicit deny in a service control policy** (error code `AccessDenied`, `AccessDeniedException` or `UnauthorizedOperation`):
+
+- The exporter writes its workbook from the regions that worked and exits 0. No `*-FAILED-*.txt` marker is written.
+- The run report shows the exporter as `PARTIAL`, and the Detail column lists the denied regions (for example `us-west-1, us-west-2 denied by SCP`). The audit summary counts these under "Partial (SCP)". A `PARTIAL` row with 0 assets means the allowed regions held nothing.
+- Any other error stays `FAILED`: a plain `AccessDenied` (a missing IAM permission, for example) or any error in an allowed region.
+- If every requested region is denied, nothing was scanned, so the exporter reports `FAILED`.
+
+Only exporters that scan regions through `utils.scan_regions_concurrent(collect_failures=True)` get this handling. Exporters that call global or single-region APIs report their own failures as before. Run through Smart Scan, a denied region is logged but is not shown as `PARTIAL`, because only the run report reads the manifest.
+
 ### Output Archives
 
 From the main menu, **Output Management > Create Output Archive** zips all files in `output/` to `ACCOUNT-NAME-export-MM.DD.YYYY.zip`.
