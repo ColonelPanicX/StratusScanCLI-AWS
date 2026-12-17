@@ -210,11 +210,12 @@ Control Tower organizations commonly attach a region-deny service control policy
 If you scan a denied region anyway, the run still completes. A region is treated as denied by policy only when AWS reports an **explicit deny in a service control policy** (error code `AccessDenied`, `AccessDeniedException` or `UnauthorizedOperation`):
 
 - The exporter writes its workbook from the regions that worked and exits 0. No `*-FAILED-*.txt` marker is written.
-- The run report shows the exporter as `PARTIAL`, and the Detail column lists the denied regions (for example `us-west-1, us-west-2 denied by SCP`). The audit summary counts these under "Partial (SCP)". A `PARTIAL` row with 0 assets means the allowed regions held nothing.
+- The exporter's status reflects only the regions it could reach: `OK` if they held data, `EMPTY` if they held nothing. A region blocked by policy is not a failure; the only fixes are to change the scan's regions or accept that those regions can't be read.
+- The run report's **Regions Denied by SCP** column lists the blocked regions (for example `us-west-1, us-west-2`), so the gap in coverage stays visible. The audit summary shows how many exporters skipped a blocked region ("SCP-denied"), and the org summary has an **SCP-Denied** column.
 - Any other error stays `FAILED`: a plain `AccessDenied` (a missing IAM permission, for example) or any error in an allowed region.
 - If every requested region is denied, nothing was scanned, so the exporter reports `FAILED`.
 
-Only exporters that scan regions through `utils.scan_regions_concurrent(collect_failures=True)` get this handling. Exporters that call global or single-region APIs report their own failures as before. Run through Smart Scan, a denied region is logged but is not shown as `PARTIAL`, because only the run report reads the manifest.
+Only exporters that scan regions through `utils.scan_regions_concurrent(collect_failures=True)` get this handling. Exporters that call global or single-region APIs report their own failures as before. Run through Smart Scan, a denied region is logged but not listed, because only the run report reads the manifest.
 
 ### Output Archives
 

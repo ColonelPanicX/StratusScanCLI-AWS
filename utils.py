@@ -1700,9 +1700,10 @@ RUN_STATUS_OK = "OK"                # exited clean, wrote at least one populated
 RUN_STATUS_EMPTY = "EMPTY"          # exited clean, ran, found 0 assets (no file written)
 RUN_STATUS_NO_OUTPUT = "NO OUTPUT"  # exited clean but saved nothing (e.g. service N/A in partition)
 RUN_STATUS_FAILED = "FAILED"        # non-zero exit / crash / timeout
-# Exited clean, but one or more regions were skipped because an SCP explicitly
-# denied them. Coverage is incomplete by org policy, not by a collection fault.
-RUN_STATUS_PARTIAL = "PARTIAL"
+# Regions an SCP explicitly denied are not a status. The status reflects only
+# the regions the scan could reach; denied regions are listed in their own
+# column (RUN_REPORT_DENIED_COLUMN) so the coverage gap stays visible (#312).
+RUN_REPORT_DENIED_COLUMN = "Regions Denied by SCP"
 
 
 def _format_sheets(sheets: Optional[dict[str, int]]) -> str:
@@ -1723,10 +1724,12 @@ def build_run_report_dataframe(
 
     Each row is one exporter attempted, with a status that distinguishes the
     outcomes auditors care about: OK (data found), EMPTY (ran, 0 assets),
-    NO OUTPUT (ran clean but nothing to export — e.g. service not in partition),
-    PARTIAL (ran clean, but some regions were explicitly denied by an SCP) and
-    FAILED. The asset count is recorded even when no spreadsheet exists,
-    which is precisely what kills the "no EC2 file, did it run?" false positive.
+    NO OUTPUT (ran clean but nothing to export — e.g. service not in partition)
+    and FAILED. Regions an SCP explicitly denied do not change the status: it
+    is judged on the regions the scan could reach, and the denied regions are
+    listed in the ``Regions Denied by SCP`` column. The asset count is recorded
+    even when no spreadsheet exists, which is precisely what kills the "no EC2
+    file, did it run?" false positive.
 
     Args:
         executor_results: list of dicts with at least ``script``, ``success``,
@@ -1760,11 +1763,11 @@ def build_run_report_dataframe(
 
         if not res.get("success", False):
             status = RUN_STATUS_FAILED
-        elif denied:
-            status = RUN_STATUS_PARTIAL
         elif written:
             status = RUN_STATUS_OK
-        elif recs:  # only empty records
+        elif recs or denied:
+            # Only empty records, or nothing saved but the allowed regions were
+            # scanned (a denial record proves the region scan ran).
             status = RUN_STATUS_EMPTY
         else:
             status = RUN_STATUS_NO_OUTPUT
@@ -1786,10 +1789,6 @@ def build_run_report_dataframe(
         detail = ""
         if status == RUN_STATUS_FAILED:
             detail = (res.get("error_message") or f"exit code {res.get('return_code')}").strip()
-        elif status == RUN_STATUS_PARTIAL:
-            detail = f"{', '.join(denied)} denied by SCP"
-            if not assets:
-                detail += "; no assets in the allowed regions"
 
         rows.append({
             "Exporter": exporter,
@@ -1798,11 +1797,13 @@ def build_run_report_dataframe(
             "Output File": file_loc,
             "Sheets": sheets_str,
             "Regions": regions,
+            RUN_REPORT_DENIED_COLUMN: ", ".join(denied),
             "Duration (s)": round(float(res.get("duration_seconds") or 0), 1),
             "Detail": detail,
         })
 
-    columns = ["Exporter", "Status", "Assets", "Output File", "Sheets", "Regions", "Duration (s)", "Detail"]
+    columns = ["Exporter", "Status", "Assets", "Output File", "Sheets", "Regions",
+               RUN_REPORT_DENIED_COLUMN, "Duration (s)", "Detail"]
     df = pd.DataFrame(rows, columns=columns)
     if not df.empty:
         df = df.sort_values("Exporter").reset_index(drop=True)
@@ -1887,7 +1888,8 @@ def build_org_summary_dataframe(account_summaries: list[dict[str, Any]]):
     Args:
         account_summaries: list of dicts with keys ``account_id``,
             ``account_name``, ``status`` (ACCOUNT_STATUS_*), ``exporters``,
-            ``ok``, ``empty``, ``no_output``, ``partial`` (optional), ``failed``,
+            ``ok``, ``empty``, ``no_output``, ``scp_denied`` (optional: exporters
+            that skipped one or more SCP-denied regions), ``failed``,
             ``total_assets``,
             ``report`` (delivered location or ""), and optional ``detail``.
 
@@ -1906,15 +1908,15 @@ def build_org_summary_dataframe(account_summaries: list[dict[str, Any]]):
             "With Data": s.get("ok", 0),
             "Empty": s.get("empty", 0),
             "No Output": s.get("no_output", 0),
-            "Partial": s.get("partial", 0),
             "Failed": s.get("failed", 0),
+            "SCP-Denied": s.get("scp_denied", 0),
             "Total Assets": s.get("total_assets", 0),
             "Report": s.get("report", ""),
             "Detail": s.get("detail", ""),
         })
 
     columns = ["Account ID", "Account", "Status", "Exporters", "With Data",
-               "Empty", "No Output", "Partial", "Failed", "Total Assets", "Report", "Detail"]
+               "Empty", "No Output", "Failed", "SCP-Denied", "Total Assets", "Report", "Detail"]
     df = pd.DataFrame(rows, columns=columns)
     if not df.empty:
         df = df.sort_values("Account").reset_index(drop=True)
@@ -3580,7 +3582,7 @@ def _resolve_policy_denials(
     Decide what to do with SCP-denied regions after a scan pass.
 
     If at least one region was scanned successfully, the denied regions are
-    recorded in the run manifest (so the run report can show PARTIAL) and
+    recorded in the run manifest (so the run report can list them) and
     dropped from the failure list. If NO region succeeded, nothing was actually
     inspected, so the denials are returned as ordinary failures: an exporter
     must not report a clean result for an account it could not read at all.
@@ -3640,7 +3642,7 @@ def scan_regions_concurrent(
           succeeded. Regions that raised an explicit SCP deny
           (:func:`is_scp_denied_error`) are NOT in ``failed_regions`` as long as
           at least one other region succeeded: they are logged and recorded in
-          the run manifest, and the run report shows PARTIAL. If no region
+          the run manifest, and the run report lists them. If no region
           succeeded they are returned as failures.
 
     Example:

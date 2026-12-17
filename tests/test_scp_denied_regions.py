@@ -5,13 +5,13 @@ Tests for SCP-denied regions (Issue #312).
 A region-deny SCP (Control Tower) makes every call into a governed region fail
 with an authorization error. Only an *explicit SCP deny* is treated as a policy
 boundary: the scanner leaves it out of the failure list, records it in the run
-manifest, and the run report shows PARTIAL. Everything else stays a failure.
+manifest, and the run report lists them. Everything else stays a failure.
 
 Covers:
 - is_scp_denied_error classification (codes, wording, wrapped exceptions)
 - scan_regions_concurrent / _scan_regions_sequential split
 - all-regions-denied stays a failure
-- run report: PARTIAL, EMPTY-with-denials, FAILED precedence
+- run report: status from reachable regions, denied-regions column, FAILED precedence
 - end to end through route_tables_export (workbook written, exit 0 vs 1)
 """
 
@@ -188,7 +188,7 @@ class TestRunReport:
     def _ok(self, name):
         return {"script": name, "success": True, "return_code": 0, "duration_seconds": 1.0}
 
-    def test_partial_with_data(self):
+    def test_denials_with_data_are_ok_with_denied_column(self):
         rows = self._build(
             [self._ok("a_export.py")],
             [
@@ -198,12 +198,13 @@ class TestRunReport:
             ],
         )
         r = rows["a_export.py"]
-        assert r["Status"] == utils.RUN_STATUS_PARTIAL == "PARTIAL"
+        assert r["Status"] == utils.RUN_STATUS_OK
         assert r["Assets"] == 4
         assert r["Output File"] == "a.xlsx"
-        assert r["Detail"] == "us-west-1, us-west-2 denied by SCP"
+        assert r[utils.RUN_REPORT_DENIED_COLUMN] == "us-west-1, us-west-2"
+        assert r["Detail"] == ""
 
-    def test_empty_allowed_regions_with_denials_is_partial_not_failed(self):
+    def test_empty_allowed_regions_with_denials_is_empty_not_failed(self):
         rows = self._build(
             [self._ok("vpc_export.py")],
             [
@@ -213,10 +214,9 @@ class TestRunReport:
             ],
         )
         r = rows["vpc_export.py"]
-        assert r["Status"] == utils.RUN_STATUS_PARTIAL
+        assert r["Status"] == utils.RUN_STATUS_EMPTY
         assert r["Assets"] == 0
-        assert "us-west-1 denied by SCP" in r["Detail"]
-        assert "no assets in the allowed regions" in r["Detail"]
+        assert r[utils.RUN_REPORT_DENIED_COLUMN] == "us-west-1"
 
     def test_denial_record_alone_is_not_mistaken_for_empty(self):
         rows = self._build(
@@ -224,13 +224,13 @@ class TestRunReport:
             [{"exporter": "rt_export.py", "rows": 0, "status": "policy_denied",
               "denied_regions": ["us-west-1"]}],
         )
-        assert rows["rt_export.py"]["Status"] == utils.RUN_STATUS_PARTIAL
+        assert rows["rt_export.py"]["Status"] == utils.RUN_STATUS_EMPTY
 
     def test_denial_records_across_collectors_are_deduplicated(self):
         rec = {"exporter": "vpc_export.py", "rows": 0, "status": "policy_denied",
                "denied_regions": ["us-west-1"]}
         rows = self._build([self._ok("vpc_export.py")], [rec, dict(rec), dict(rec)])
-        assert rows["vpc_export.py"]["Detail"].startswith("us-west-1 denied by SCP")
+        assert rows["vpc_export.py"][utils.RUN_REPORT_DENIED_COLUMN] == "us-west-1"
 
     def test_failed_exit_wins_over_denials(self):
         rows = self._build(
@@ -241,12 +241,23 @@ class TestRunReport:
         )
         assert rows["x_export.py"]["Status"] == utils.RUN_STATUS_FAILED
 
-    def test_org_summary_has_partial_column(self):
+    def test_no_denials_leaves_column_blank(self):
+        rows = self._build(
+            [self._ok("a_export.py")],
+            [{"exporter": "a_export.py", "rows": 1, "status": "written", "file": "a.xlsx"}],
+        )
+        assert rows["a_export.py"][utils.RUN_REPORT_DENIED_COLUMN] == ""
+
+    def test_partial_status_no_longer_exists(self):
+        assert not hasattr(utils, "RUN_STATUS_PARTIAL")
+
+    def test_org_summary_has_scp_denied_column(self):
         df = utils.build_org_summary_dataframe([
-            {"account_id": "1", "account_name": "A", "status": "SCANNED", "partial": 3},
+            {"account_id": "1", "account_name": "A", "status": "SCANNED", "scp_denied": 3},
             {"account_id": "2", "account_name": "B", "status": "SCANNED"},
         ])
-        assert list(df["Partial"]) == [3, 0]
+        assert list(df["SCP-Denied"]) == [3, 0]
+        assert "Partial" not in df.columns
 
 
 class TestRouteTablesEndToEnd:
@@ -328,4 +339,5 @@ class TestRouteTablesEndToEnd:
               "duration_seconds": 1.0}],
             utils.read_run_manifest(str(manifest)),
         )
-        assert df.iloc[0]["Status"] == utils.RUN_STATUS_PARTIAL
+        assert df.iloc[0]["Status"] == utils.RUN_STATUS_EMPTY
+        assert df.iloc[0][utils.RUN_REPORT_DENIED_COLUMN] == "us-west-1"

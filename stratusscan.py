@@ -1291,7 +1291,12 @@ def _audit_counts(report_df) -> dict:
         "ok": counts.get(utils.RUN_STATUS_OK, 0),
         "empty": counts.get(utils.RUN_STATUS_EMPTY, 0),
         "no_output": counts.get(utils.RUN_STATUS_NO_OUTPUT, 0),
-        "partial": counts.get(utils.RUN_STATUS_PARTIAL, 0),
+        # Exporters that skipped SCP-denied regions (any status but FAILED);
+        # informational, not a status (#312).
+        "scp_denied": int(
+            ((report_df[utils.RUN_REPORT_DENIED_COLUMN] != "")
+             & (report_df["Status"] != utils.RUN_STATUS_FAILED)).sum()
+        ) if not report_df.empty else 0,
         "failed": counts.get(utils.RUN_STATUS_FAILED, 0),
         "total_assets": int(report_df["Assets"].sum()) if not report_df.empty else 0,
     }
@@ -1420,12 +1425,12 @@ def _run_full_audit(regions_arg, output) -> None:
     print(f"  With data     : {c['ok']}  ({c['total_assets']} assets)")
     print(f"  Empty (0)     : {c['empty']}")
     print(f"  No output     : {c['no_output']}")
-    print(f"  Partial (SCP) : {c['partial']}")
     print(f"  Failed        : {c['failed']}")
+    print(f"  SCP-denied    : {c['scp_denied']}  (skipped SCP-blocked regions; also counted above)")
     print(f"  Run report    : {report_location}")
     print("=" * 60)
 
-    sys.exit(0 if results and (c["ok"] + c["partial"]) > 0 else 1)
+    sys.exit(0 if results and (c["ok"] + c["scp_denied"]) > 0 else 1)
 
 
 def _run_org_audit(regions_arg, output, scan_role, exclude_arg) -> None:
@@ -1507,7 +1512,7 @@ def _run_org_audit(regions_arg, output, scan_role, exclude_arg) -> None:
             summaries.append({
                 "account_id": aid, "account_name": aname,
                 "status": utils.ACCOUNT_STATUS_ROLE_FAILED,
-                "exporters": 0, "ok": 0, "empty": 0, "no_output": 0, "partial": 0, "failed": 0,
+                "exporters": 0, "ok": 0, "empty": 0, "no_output": 0, "scp_denied": 0, "failed": 0,
                 "total_assets": 0, "report": "", "detail": (err or "")[:300],
             })
             continue
@@ -1522,7 +1527,7 @@ def _run_org_audit(regions_arg, output, scan_role, exclude_arg) -> None:
             "account_id": aid, "account_name": aname,
             "status": utils.ACCOUNT_STATUS_SCANNED,
             "exporters": len(results), "ok": c["ok"], "empty": c["empty"],
-            "no_output": c["no_output"], "partial": c["partial"], "failed": c["failed"],
+            "no_output": c["no_output"], "scp_denied": c["scp_denied"], "failed": c["failed"],
             "total_assets": c["total_assets"], "report": report_loc or "", "detail": "",
         })
         print(f"  done — {c['ok']} with data, {c['total_assets']} assets, {c['failed']} failed")
