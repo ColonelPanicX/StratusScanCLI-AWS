@@ -1,5 +1,6 @@
 # AI Agent Directories
 .claude/
+.agents/
 .codex/
 .gemini/
 

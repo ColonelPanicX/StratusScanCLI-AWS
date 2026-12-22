@@ -408,6 +408,7 @@ def save_settings(settings):
     config_file = Path(__file__).parent / 'config.json'
     with open(config_file, 'w') as f:
         json.dump(config, f, indent=2)
+    utils.secure_output_file(config_file)  # holds account names and IDs (#320)
 
     print("\n" + "="*70)
     print("SETTINGS SAVED SUCCESSFULLY")

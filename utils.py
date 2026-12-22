@@ -171,6 +171,10 @@ def setup_logging(script_name: str = "stratusscan", log_to_file: bool = True) ->
     """
     global logger, _logging_configured
 
+    # Owner-only permissions for everything this process writes from here on:
+    # logs, exports, markers, run reports (#320). Every exporter calls this first.
+    restrict_new_file_permissions()
+
     # Create logger
     logger = logging.getLogger('stratusscan')
     logger.setLevel(logging.DEBUG)
@@ -201,6 +205,7 @@ def setup_logging(script_name: str = "stratusscan", log_to_file: bool = True) ->
             # Create logs directory if it doesn't exist
             logs_dir = Path(__file__).parent / "logs"
             logs_dir.mkdir(exist_ok=True)
+            secure_output_dir(logs_dir)
 
             # Remove stale log files before creating the new one
             _cleanup_old_logs(logs_dir)
@@ -966,7 +971,8 @@ def get_output_dir() -> Path:
     Returns:
         Path: Path to the output directory (guaranteed to exist)
     """
-    if _SCRIPT_ARGS is not None and _SCRIPT_ARGS.output_dir != "output":
+    custom = _SCRIPT_ARGS is not None and _SCRIPT_ARGS.output_dir != "output"
+    if custom:
         output_dir = Path(_SCRIPT_ARGS.output_dir)
         if not output_dir.is_absolute():
             output_dir = Path.cwd() / output_dir
@@ -974,7 +980,12 @@ def get_output_dir() -> Path:
         root_dir = get_stratusscan_root()
         output_dir = root_dir / "output"
 
+    existed = output_dir.exists()
     output_dir.mkdir(parents=True, exist_ok=True)
+    # Owner-only (#320). A folder the user named with --output-dir that already
+    # existed is theirs, so its permissions are left alone.
+    if not (custom and existed):
+        secure_output_dir(output_dir)
     return output_dir
 
 # Characters that can redirect a path or corrupt a filename: path separators,
@@ -1100,11 +1111,133 @@ def create_export_filename(
 
     return candidate
 
+# ---------------------------------------------------------------------------
+# Output hardening (Issue #320): formula injection and file permissions
+# ---------------------------------------------------------------------------
+#
+# Any text AWS returns (tag values, names, descriptions) is attacker-controlled
+# for anyone who can write that field in a scanned account. openpyxl stores a
+# string that starts with "=" as a live formula, and spreadsheet apps evaluate
+# CSV cells that start with = + - @ (or tab / CR) as formulas. StratusScan never
+# writes a formula on purpose, so every formula cell is stored as text.
+
+_CSV_FORMULA_TRIGGERS = ("=", "+", "-", "@", "\t", "\r")
+# A plain number ("-1", "+3.5e2") can't carry a formula, so it is left alone.
+_PLAIN_NUMBER_RE = re.compile(r"[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?")
+
+
+def neutralize_formula_cells(worksheet) -> int:
+    """
+    Store every formula cell in an openpyxl worksheet as plain text.
+
+    The cell value is unchanged; the spreadsheet app shows the literal text and
+    never evaluates it. Call before saving any workbook built from AWS data.
+
+    Returns:
+        Number of cells changed.
+    """
+    changed = 0
+    for row in worksheet.iter_rows():
+        for cell in row:
+            if cell.data_type == "f":
+                cell.data_type = "s"
+                changed += 1
+    return changed
+
+
+def neutralize_csv_value(value: Any) -> Any:
+    """
+    Prefix a string that a spreadsheet app would treat as a formula with "'".
+
+    Applies the OWASP CSV-injection guard to strings that start with
+    ``= + - @``, tab or carriage return. Non-strings, plain numbers written as
+    text ("-1") and a lone "+" or "-" are returned unchanged.
+    """
+    if not isinstance(value, str) or not value.startswith(_CSV_FORMULA_TRIGGERS):
+        return value
+    if value in ("+", "-") or _PLAIN_NUMBER_RE.fullmatch(value):
+        return value
+    return "'" + value
+
+
+def neutralize_csv_frame(df):
+    """
+    Return a copy of a DataFrame safe to write as CSV: every string cell and
+    column name that would be read as a formula gets a leading "'".
+    Numeric columns are never touched.
+    """
+    import pandas as pd
+
+    out = df.copy()
+    for col in out.columns:
+        series = out[col]
+        if pd.api.types.is_object_dtype(series) or pd.api.types.is_string_dtype(series):
+            out[col] = series.map(neutralize_csv_value)
+    out.columns = [neutralize_csv_value(c) for c in out.columns]
+    return out
+
+
+def restrict_new_file_permissions() -> None:
+    """
+    Make files and folders this process creates from now on owner-only
+    (umask 077). Exports describe a whole account and should not be readable
+    by other users on the same machine. Child processes inherit the umask.
+    No effect on Windows.
+    """
+    if os.name == "posix":
+        os.umask(0o077)
+
+
+def secure_output_file(path: Any) -> None:
+    """
+    Set an output file to owner read/write only (0600), whatever umask it was
+    created under. No effect on Windows. Best-effort: never raises.
+    """
+    _chmod_owner_only(path, 0o600)
+
+
+def secure_output_dir(path: Any) -> None:
+    """
+    Set a StratusScan-owned folder (output/, logs/, .checkpoints/) to owner-only
+    (0700). This also covers files inside it that were created before the
+    umask change, or by an older version. No effect on Windows. Never raises.
+    """
+    _chmod_owner_only(path, 0o700)
+
+
+def _chmod_owner_only(path: Any, mode: int) -> None:
+    if os.name != "posix":
+        return
+    try:
+        os.chmod(path, mode)
+    except Exception as e:  # noqa: BLE001
+        # A failed security control must be visible in the normal log.
+        logging.getLogger("stratusscan").warning(
+            "Could not restrict permissions on %s: %s", path, e
+        )
+
+
+def _remove_failed_output(path: Any) -> None:
+    """Delete a workbook a failed save left behind, so no partial or
+    un-neutralized file is delivered or archived. Never raises."""
+    try:
+        os.remove(path)
+    except FileNotFoundError:
+        pass
+    except Exception as e:  # noqa: BLE001
+        logging.getLogger("stratusscan").warning(
+            "Could not remove partial export %s: %s", path, e
+        )
+
+
 def _adjust_column_widths(worksheet, df) -> None:
     """Set Excel column widths to fit content (max 50 chars)."""
     from openpyxl.utils import get_column_letter
     for i, column in enumerate(df.columns):
-        column_width = max(df[column].astype(str).map(len).max(), len(column)) + 2
+        # len(str(v)), not astype(str): on pandas 3, astype(str) keeps NaN as a
+        # float, and len() of it made the whole save fail.
+        longest = df[column].map(lambda v: len(str(v))).max() if len(df) else 0
+        column_width = max(int(longest), len(str(column))) + 2
         column_width = min(column_width, 50)
         worksheet.column_dimensions[get_column_letter(i + 1)].width = column_width
 
@@ -1152,7 +1285,8 @@ def save_dataframe_to_excel(df, filename: str, sheet_name: str = "Data", auto_ad
 
             output_path = get_output_filepath(filename)
             os.makedirs(os.path.dirname(output_path), exist_ok=True)
-            df.to_csv(output_path, index=False)
+            neutralize_csv_frame(df).to_csv(output_path, index=False)
+            secure_output_file(output_path)
             logger.info(_scrub_log(f"Data successfully exported to: {output_path}"))
             return _finalize_export(str(output_path), rows)
 
@@ -1161,19 +1295,22 @@ def save_dataframe_to_excel(df, filename: str, sheet_name: str = "Data", auto_ad
         output_path = get_output_filepath(filename)
         os.makedirs(os.path.dirname(output_path), exist_ok=True)
 
-        # Save to Excel
-        if auto_adjust_columns:
-            # Create Excel writer using context manager to ensure proper close/save
+        # Save to Excel. Formula cells are stored as text before the workbook
+        # is written (#320). ExcelWriter saves on exit even when the block
+        # raises, so a failed save removes what it wrote.
+        try:
             with pd.ExcelWriter(output_path, engine='openpyxl') as writer:
-                # Write DataFrame to Excel
                 df.to_excel(writer, sheet_name=sheet_name, index=False)
+                worksheet = writer.sheets[sheet_name]
+                neutralize_formula_cells(worksheet)
 
                 # Auto-adjust column widths (skip if DataFrame is empty)
-                if not df.empty:
-                    _adjust_column_widths(writer.sheets[sheet_name], df)
-        else:
-            # Save directly without adjusting columns
-            df.to_excel(output_path, sheet_name=sheet_name, index=False)
+                if auto_adjust_columns and not df.empty:
+                    _adjust_column_widths(worksheet, df)
+        except Exception:
+            _remove_failed_output(output_path)
+            raise
+        secure_output_file(output_path)
 
         logger.info(_scrub_log(f"Data successfully exported to: {output_path}"))
         return _finalize_export(str(output_path), rows)
@@ -1243,7 +1380,8 @@ def save_multiple_dataframes_to_excel(dataframes_dict: dict[str, Any], filename:
                 slug = _re.sub(r'[^a-z0-9]+', '-', sheet_name.lower()).strip('-')
                 csv_filename = f"{base_stem}-{slug}.csv"
                 csv_path = output_dir / csv_filename
-                df.to_csv(csv_path, index=False)
+                neutralize_csv_frame(df).to_csv(csv_path, index=False)
+                secure_output_file(csv_path)
                 logger.info(_scrub_log(f"Data successfully exported to: {csv_path}"))
                 delivered.append(deliver_output(str(csv_path)))
 
@@ -1272,15 +1410,23 @@ def save_multiple_dataframes_to_excel(dataframes_dict: dict[str, Any], filename:
             sanitized_dict[safe] = df
         dataframes_dict = sanitized_dict
 
-        # Create Excel writer using context manager to ensure proper close/save
-        with pd.ExcelWriter(output_path, engine='openpyxl') as writer:
-            # Write each DataFrame to a separate sheet
-            for sheet_name, df in dataframes_dict.items():
-                df.to_excel(writer, sheet_name=sheet_name, index=False)
+        # Create Excel writer using context manager to ensure proper close/save.
+        # ExcelWriter saves on exit even when the block raises, so a failed save
+        # removes what it wrote (#320).
+        try:
+            with pd.ExcelWriter(output_path, engine='openpyxl') as writer:
+                # Write each DataFrame to a separate sheet
+                for sheet_name, df in dataframes_dict.items():
+                    df.to_excel(writer, sheet_name=sheet_name, index=False)
+                    neutralize_formula_cells(writer.sheets[sheet_name])
 
-                # Auto-adjust column widths (skip if DataFrame is empty)
-                if not df.empty:
-                    _adjust_column_widths(writer.sheets[sheet_name], df)
+                    # Auto-adjust column widths (skip if DataFrame is empty)
+                    if not df.empty:
+                        _adjust_column_widths(writer.sheets[sheet_name], df)
+        except Exception:
+            _remove_failed_output(output_path)
+            raise
+        secure_output_file(output_path)
 
         logger.info(_scrub_log(f"Data successfully exported to: {output_path}"))
         return _finalize_export(str(output_path), total_rows, sheets)
@@ -2904,6 +3050,7 @@ class ProgressCheckpoint:
 
         self.checkpoint_dir = Path(checkpoint_dir)
         self.checkpoint_dir.mkdir(exist_ok=True)
+        secure_output_dir(self.checkpoint_dir)
 
         # Checkpoint file path — operation_name is caller-supplied, so sanitize
         # the component and confirm containment in checkpoint_dir (CWE-73).
@@ -3188,6 +3335,7 @@ def load_config() -> tuple[dict[str, str], dict[str, Any]]:
             try:
                 with open(config_file, "w", encoding="utf-8") as f:
                     json.dump(default_config, f, indent=2)
+                secure_output_file(config_file)
 
                 msg = (
                     f"Created default config.json at {config_file}. "
@@ -3319,6 +3467,7 @@ def add_account_mapping(account_id: str, account_name: str) -> bool:
                 with open(tmp_path, "w", encoding="utf-8") as f:
                     json.dump(config, f, indent=2)
                 os.replace(tmp_path, config_file)
+                secure_output_file(config_file)
 
                 # Update in-memory cache only after successful file write
                 ACCOUNT_MAPPINGS[account_id] = account_name
@@ -3439,6 +3588,7 @@ def add_cross_account_role(account_id: str, role_arn: str) -> bool:
             with open(tmp_path, "w", encoding="utf-8") as f:
                 json.dump(config, f, indent=2)
             os.replace(tmp_path, config_file)
+            secure_output_file(config_file)
 
             # Update in-memory cache after successful write
             CONFIG_DATA.setdefault("cross_account_roles", {})[account_id] = role_arn
@@ -3494,6 +3644,7 @@ def remove_cross_account_role(account_id: str) -> bool:
             with open(tmp_path, "w", encoding="utf-8") as f:
                 json.dump(config, f, indent=2)
             os.replace(tmp_path, config_file)
+            secure_output_file(config_file)
 
             # Update in-memory cache
             CONFIG_DATA.get("cross_account_roles", {}).pop(account_id, None)

@@ -1683,7 +1683,10 @@ def _export_policies_to_excel(managed_policies, inline_policies, account_id, acc
                                 elif risk_value == 'Low':
                                     ws.cell(row=row, column=risk_col).fill = PatternFill(start_color='E0FFE0', end_color='E0FFE0', fill_type='solid')
 
+                for ws in wb.worksheets:
+                    utils.neutralize_formula_cells(ws)
                 wb.save(output_path)
+                utils.secure_output_file(output_path)
 
             except Exception as e:
                 utils.log_warning(f"Could not apply conditional formatting: {e}")

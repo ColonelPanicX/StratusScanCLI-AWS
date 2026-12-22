@@ -363,16 +363,9 @@ def create_excel_file(account_name, volumes_data, region_input="all"):
         datetime.datetime.now().strftime("%m.%d.%Y")
     )
 
-    # Save using the utility function
-    saved_path = utils.save_dataframe_to_excel(df, filename)
-
-    if saved_path:
-        return saved_path
-    else:
-        # Fallback to direct save if utils function fails
-        output_path = utils.get_output_filepath(filename)
-        df.to_excel(output_path, index=False)
-        return output_path
+    # Save using the utility function. No direct-write fallback: a failed save
+    # returns None so the caller reports the failure (#320).
+    return utils.save_dataframe_to_excel(df, filename)
 
 def main():
     """

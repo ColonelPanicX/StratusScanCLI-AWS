@@ -40,3 +40,15 @@ def _no_sdk_floor_prompt(monkeypatch):
     it to a log warning. tests/test_sdk_floor.py clears this to test the prompt.
     """
     monkeypatch.setenv("STRATUSSCAN_SDK_FLOOR_HANDLED", "1")
+
+
+@pytest.fixture(autouse=True)
+def _restore_umask():
+    """utils.setup_logging() sets umask 077 for the process (#320); keep it from
+    leaking from one test into the rest of the suite."""
+    import os
+
+    old = os.umask(0o022)
+    os.umask(old)
+    yield
+    os.umask(old)

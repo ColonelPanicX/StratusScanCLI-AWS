@@ -618,7 +618,8 @@ def export_to_csv(buckets_info, account_name, target_region=None):
     csv_path = utils.get_output_filepath(csv_filename)
 
     # Write data to CSV
-    df.to_csv(csv_path, index=False)
+    utils.neutralize_csv_frame(df).to_csv(csv_path, index=False)
+    utils.secure_output_file(csv_path)
 
     utils.log_success(f"AWS S3 data successfully exported to: {csv_path}")
     return str(csv_path)

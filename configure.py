@@ -335,6 +335,7 @@ def save_configuration(config: dict, config_path: Path) -> bool:
         # Save new configuration
         with open(config_path, 'w') as f:
             json.dump(config, f, indent=2)
+        utils.secure_output_file(config_path)
 
         print(f"✅ Configuration saved successfully to: {config_path}")
         _config_modified = False
@@ -1572,6 +1573,8 @@ def validate_only() -> bool:
 
 def main():
     """Main function to run the configuration tool."""
+    # config.json holds account names and IDs: owner-only (#320).
+    utils.restrict_new_file_permissions()
     try:
         # Run background checks
         run_background_checks()

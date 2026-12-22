@@ -352,6 +352,15 @@ PROD-ACCOUNT-waf-all-export-03.03.2026.xlsx
 
 Most exports produce multi-sheet workbooks — one sheet per resource type (e.g., the ELB export has Load Balancers, Target Groups, and Listeners sheets).
 
+### Output Safety
+
+Anyone who can write a tag, name or description in a scanned account controls some of the text in your export. StratusScan never writes a formula, so that text can't run when the file is opened:
+
+- **Excel (`.xlsx`):** a value that starts with `=` is stored as plain text. The cell shows exactly what AWS returned and Excel doesn't evaluate it.
+- **CSV:** a value that starts with `=`, `+`, `-`, `@`, a tab or a carriage return gets a leading `'` (the OWASP CSV-injection guard). The `'` is part of the value in the file, so scripts that read the CSV will see it. Plain numbers such as `-1` are left alone.
+
+Exports describe a whole account, so they are **owner-only**: files are created `0600`, and the `output/`, `logs/` and `.checkpoints/` folders `0700` (`config.json` too, since it holds account names). A folder you name with `--output-dir` that already exists keeps its own permissions. If another user or a shared drive needs to read the exports, copy them there or change the permissions yourself.
+
 ---
 
 ## Troubleshooting
