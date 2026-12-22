@@ -25,7 +25,9 @@ Features:
 - Phase 4B Performance Optimization (concurrent region scanning, session-level caching)
 """
 
+import contextlib
 import datetime
+import functools
 import importlib
 import json
 import logging
@@ -49,6 +51,7 @@ import boto3
 import botocore
 from botocore.client import BaseClient
 from botocore.config import Config
+from botocore.exceptions import ConnectTimeoutError, EndpointConnectionError
 
 # openpyxl is imported lazily inside _adjust_column_widths to avoid a hard
 # import failure when the package is not installed (e.g. fresh clone before
@@ -174,6 +177,11 @@ def setup_logging(script_name: str = "stratusscan", log_to_file: bool = True) ->
     # Owner-only permissions for everything this process writes from here on:
     # logs, exports, markers, run reports (#320). Every exporter calls this first.
     restrict_new_file_permissions()
+
+    # An exporter process exits non-zero, with a FAILED marker, if any AWS call,
+    # save or upload failed during the run (#324).
+    if _is_exporter_process():
+        enable_failure_ledger_enforcement()
 
     # Create logger
     logger = logging.getLogger('stratusscan')
@@ -1091,6 +1099,7 @@ def create_export_filename(
     # account_mappings in config.json, so a crafted entry must not be able to
     # steer the export out of the output directory. Ordinary names are unchanged.
     account_name = sanitize_filename_component(account_name)
+    _note_export_account(account_name)
     resource_type = sanitize_filename_component(resource_type)
     suffix = sanitize_filename_component(suffix)
 
@@ -1316,7 +1325,9 @@ def save_dataframe_to_excel(df, filename: str, sheet_name: str = "Data", auto_ad
         return _finalize_export(str(output_path), rows)
 
     except Exception as e:
-        logger.error(f"Error saving file: {e}")
+        # Callers mostly ignore the None; the ledger makes the exporter fail (#324).
+        record_collection_failure(f"save {os.path.basename(str(filename))}", str(e))
+        get_logger().error(f"Error saving file: {e}")
         return None
 
 def save_multiple_dataframes_to_excel(dataframes_dict: dict[str, Any], filename: str, prepare: bool = False) -> Optional[str]:
@@ -1432,7 +1443,9 @@ def save_multiple_dataframes_to_excel(dataframes_dict: dict[str, Any], filename:
         return _finalize_export(str(output_path), total_rows, sheets)
 
     except Exception as e:
-        logger.error(f"Error saving file: {e}")
+        # Callers mostly ignore the None; the ledger makes the exporter fail (#324).
+        record_collection_failure(f"save {os.path.basename(str(filename))}", str(e))
+        get_logger().error(f"Error saving file: {e}")
         return None
 
 
@@ -1526,7 +1539,10 @@ def _resolve_bucket_region(bucket: str, bootstrap_region: str) -> Optional[str]:
     """
     try:
         client = get_boto3_client("s3", bootstrap_region)
-        loc = client.get_bucket_location(Bucket=bucket).get("LocationConstraint")
+        # A probe with a fallback: its failure is not a collection gap. If the
+        # fallback region is wrong, the upload itself fails and is recorded.
+        with suppress_failure_ledger():
+            loc = client.get_bucket_location(Bucket=bucket).get("LocationConstraint")
         return loc or "us-east-1"
     except Exception as e:
         logging.getLogger("stratusscan").debug(
@@ -1570,11 +1586,14 @@ def upload_to_s3(
     """
     log = logging.getLogger("stratusscan")
 
+    upload_scope = f"upload {os.path.basename(str(local_path))}"
     if not os.path.exists(local_path):
         log.error("upload_to_s3: local file does not exist: %s", local_path)
+        record_collection_failure(upload_scope, "local file does not exist")
         return None
     if not bucket:
         log.error("upload_to_s3: no bucket configured; cannot upload %s", local_path)
+        record_collection_failure(upload_scope, "no S3 bucket configured")
         return None
 
     bootstrap = _s3_bootstrap_region()
@@ -1588,6 +1607,8 @@ def upload_to_s3(
     except Exception as e:
         log.error("S3 upload failed for %s -> s3://%s/%s: %s", local_path, bucket, key, e)
         log.error("Local file retained at: %s", local_path)
+        # The file is still on local disk, but it was not delivered (#324).
+        record_collection_failure(upload_scope, f"s3://{bucket}/{key}: {e}")
         return None
 
     uri = f"s3://{bucket}/{key}"
@@ -1743,6 +1764,7 @@ def _record_run_manifest(
     file_location: Optional[str],
     sheets: Optional[dict[str, int]] = None,
     denied_regions: Optional[list[str]] = None,
+    failures: Optional[list[str]] = None,
 ) -> None:
     """
     Append one record to the per-run manifest if STRATUSSCAN_RUN_MANIFEST is set.
@@ -1754,11 +1776,13 @@ def _record_run_manifest(
     Args:
         filename: The export filename (basename used as the resource hint).
         rows: Total asset/row count across all sheets.
-        status: "written", "empty" or "policy_denied".
+        status: "written", "empty", "policy_denied" or "failed".
         file_location: Final delivered location (local path or s3:// URI), or None.
         sheets: Optional per-sheet row counts.
         denied_regions: Regions skipped because an SCP explicitly denied them
             (status "policy_denied" records only; see :func:`is_scp_denied_error`).
+        failures: Failed AWS calls or steps, one line each (status "failed"
+            records only; written by the failure ledger, #324).
     """
     manifest_path = os.environ.get("STRATUSSCAN_RUN_MANIFEST", "").strip()
     if not manifest_path:
@@ -1779,6 +1803,8 @@ def _record_run_manifest(
         }
         if denied_regions:
             record["denied_regions"] = sorted(set(denied_regions))
+        if failures:
+            record["failures"] = list(failures)
         # Append-only JSONL; concurrent appends are avoided because exporters
         # run sequentially, but a single write() of one line is atomic enough.
         with open(manifest_path, "a", encoding="utf-8") as fh:
@@ -1845,11 +1871,29 @@ def read_run_manifest(manifest_path: str) -> list[dict[str, Any]]:
 RUN_STATUS_OK = "OK"                # exited clean, wrote at least one populated export
 RUN_STATUS_EMPTY = "EMPTY"          # exited clean, ran, found 0 assets (no file written)
 RUN_STATUS_NO_OUTPUT = "NO OUTPUT"  # exited clean but saved nothing (e.g. service N/A in partition)
-RUN_STATUS_FAILED = "FAILED"        # non-zero exit / crash / timeout
+RUN_STATUS_FAILED = "FAILED"        # non-zero exit / crash / timeout / failed calls (#324)
 # Regions an SCP explicitly denied are not a status. The status reflects only
 # the regions the scan could reach; denied regions are listed in their own
 # column (RUN_REPORT_DENIED_COLUMN) so the coverage gap stays visible (#312).
 RUN_REPORT_DENIED_COLUMN = "Regions Denied by SCP"
+
+# Exit codes for headless runs (--run-all, --org-scan, resource bundles; #324).
+EXIT_OK = 0        # nothing failed (every exporter OK, EMPTY or NO OUTPUT)
+EXIT_FATAL = 1     # could not run, or nothing succeeded
+EXIT_NO_BUCKET = 2  # --output s3 with no bucket configured
+EXIT_PARTIAL = 3   # some exporters or accounts failed, the rest succeeded
+
+
+def headless_exit_code(attempted: int, failed: int) -> int:
+    """
+    Exit code for a headless run of ``attempted`` units (exporters or
+    accounts) of which ``failed`` failed: 0 when none failed, 3 when some did,
+    1 when all did or nothing was attempted. A run where every exporter is
+    legitimately EMPTY exits 0.
+    """
+    if attempted <= 0 or failed >= attempted:
+        return EXIT_FATAL
+    return EXIT_PARTIAL if failed > 0 else EXIT_OK
 
 
 def _format_sheets(sheets: Optional[dict[str, int]]) -> str:
@@ -1904,10 +1948,18 @@ def build_run_report_dataframe(
             for region in (r.get("denied_regions") or [])
         })
         recs = [r for r in recs if r.get("status") != "policy_denied"]
+        # Failed AWS calls, saves or uploads recorded by the exporter's failure
+        # ledger (#324). They fail the exporter even if it exited 0.
+        failed_steps = [
+            line
+            for r in recs if r.get("status") == "failed"
+            for line in (r.get("failures") or ["collection failed"])
+        ]
+        recs = [r for r in recs if r.get("status") != "failed"]
         written = [r for r in recs if r.get("status") == "written"]
         assets = sum(int(r.get("rows") or 0) for r in recs)
 
-        if not res.get("success", False):
+        if not res.get("success", False) or failed_steps:
             status = RUN_STATUS_FAILED
         elif written:
             status = RUN_STATUS_OK
@@ -1933,7 +1985,11 @@ def build_run_report_dataframe(
             regions = recs[0]["regions"]
 
         detail = ""
-        if status == RUN_STATUS_FAILED:
+        if failed_steps:
+            shown = "; ".join(failed_steps[:5])
+            more = f" (+{len(failed_steps) - 5} more)" if len(failed_steps) > 5 else ""
+            detail = f"{len(failed_steps)} failed call(s) or step(s): {shown}{more}"
+        elif status == RUN_STATUS_FAILED:
             detail = (res.get("error_message") or f"exit code {res.get('return_code')}").strip()
 
         rows.append({
@@ -2220,6 +2276,13 @@ def aws_error_handler(
                         log_error(f"{operation_name}: Unexpected error", e)
                         if reraise:
                             raise
+                        # The client hook records failed requests (#324); it
+                        # never sees a bad parameter or a bug in the collector,
+                        # which would otherwise become default_return silently.
+                        if not getattr(e, "_stratusscan_ledger_seen", False):
+                            record_collection_failure(
+                                operation_name, f"{type(e).__name__}: {e}", type(e).__name__
+                            )
                         return default_return
 
                 except ImportError:
@@ -4012,6 +4075,8 @@ def write_failure_marker(
             lines.append(f"  - {scope}: {error}")
         marker_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
         log_error(f"Wrote failure marker: {marker_path}")
+        with _ledger_lock:
+            _ledger_markers.append(str(marker_path))
         return str(marker_path)
     except Exception as e:
         # Never let marker-writing itself mask the underlying failure.
@@ -4048,6 +4113,436 @@ def report_collection_failures(
         f"{scopes}. Exported data is INCOMPLETE."
     )
     return write_failure_marker(account_name, resource_type, failed_scopes)
+
+
+# ---------------------------------------------------------------------------
+# Failure ledger (#324): no failed AWS call, save or upload goes unseen
+# ---------------------------------------------------------------------------
+#
+# Exporters catch errors in many places: @aws_error_handler(default_return=[]),
+# inner ``except: log_warning`` blocks, region scans without collect_failures.
+# Each of those can turn a denied call into a missing sheet with exit 0. The
+# ledger is the shared safety net: every client from get_boto3_client() records
+# its failed calls through botocore's ``after-call`` / ``after-call-error``
+# events, whatever the exporter then does with the exception.
+#
+# In an exporter process (scripts/*_export.py run as the main script) the ledger
+# is enforced at exit: the failed calls go into the FAILED marker and the run
+# manifest, and the process exits 1. Everywhere else (tests, configure.py
+# permission probes, the stratusscan.py parent) it only records.
+#
+# A response that means "nothing is configured here" is not a failure. Those are
+# listed explicitly below, keyed as narrowly as the meaning allows. Anything not
+# listed counts as a failure: a false FAILED is visible and can be tuned; a
+# false OK is the outcome the North Star rules out.
+
+# (boto3 service name, operation name) -> error codes meaning "not configured".
+_LEDGER_EXPECTED_BY_OPERATION: dict[tuple[str, str], frozenset[str]] = {
+    ("s3", "GetBucketPolicy"): frozenset({"NoSuchBucketPolicy"}),
+    ("s3", "GetBucketPolicyStatus"): frozenset({"NoSuchBucketPolicy"}),
+    ("s3", "GetBucketEncryption"): frozenset({"ServerSideEncryptionConfigurationNotFoundError"}),
+    ("s3", "GetBucketLifecycleConfiguration"): frozenset({"NoSuchLifecycleConfiguration"}),
+    ("s3", "GetBucketLifecycle"): frozenset({"NoSuchLifecycleConfiguration"}),
+    ("s3", "GetBucketTagging"): frozenset({"NoSuchTagSet"}),
+    ("s3", "GetBucketWebsite"): frozenset({"NoSuchWebsiteConfiguration"}),
+    ("s3", "GetBucketCors"): frozenset({"NoSuchCORSConfiguration"}),
+    ("s3", "GetBucketReplication"): frozenset({"ReplicationConfigurationNotFoundError"}),
+    ("s3", "GetObjectLockConfiguration"): frozenset({"ObjectLockConfigurationNotFoundError"}),
+    ("s3", "GetPublicAccessBlock"): frozenset({"NoSuchPublicAccessBlockConfiguration"}),
+    ("s3", "GetBucketOwnershipControls"): frozenset({"OwnershipControlsNotFoundError"}),
+    ("s3control", "GetPublicAccessBlock"): frozenset({"NoSuchPublicAccessBlockConfiguration"}),
+    ("s3control", "GetAccessPointPolicy"): frozenset({"NoSuchAccessPointPolicy"}),
+    ("s3control", "GetAccessPointPolicyStatus"): frozenset({"NoSuchAccessPointPolicy"}),
+    # An instance launched from an AMI that was since deregistered.
+    ("ec2", "DescribeImages"): frozenset({"InvalidAMIID.NotFound", "InvalidAMIID.Unavailable"}),
+    ("iam", "GetLoginProfile"): frozenset({"NoSuchEntity"}),
+    ("lambda", "GetPolicy"): frozenset({"ResourceNotFoundException"}),
+    ("lambda", "GetFunctionUrlConfig"): frozenset({"ResourceNotFoundException"}),
+    ("ecr", "GetRepositoryPolicy"): frozenset({"RepositoryPolicyNotFoundException"}),
+    ("ecr", "GetLifecyclePolicy"): frozenset({"LifecyclePolicyNotFoundException"}),
+    ("efs", "DescribeFileSystemPolicy"): frozenset({"PolicyNotFound"}),
+    ("efs", "DescribeBackupPolicy"): frozenset({"PolicyNotFound"}),
+    ("kms", "GetKeyRotationStatus"): frozenset({"UnsupportedOperationException"}),
+    ("backup", "GetBackupVaultAccessPolicy"): frozenset({"ResourceNotFoundException"}),
+    ("backup", "GetBackupVaultNotifications"): frozenset({"ResourceNotFoundException"}),
+    ("glacier", "GetVaultAccessPolicy"): frozenset({"ResourceNotFoundException"}),
+    ("glacier", "GetVaultLock"): frozenset({"ResourceNotFoundException"}),
+    ("glacier", "GetVaultNotifications"): frozenset({"ResourceNotFoundException"}),
+    ("wafv2", "GetLoggingConfiguration"): frozenset({"WAFNonexistentItemException"}),
+    ("cloudtrail", "GetInsightSelectors"): frozenset({"InsightNotEnabledException"}),
+    ("shield", "DescribeSubscription"): frozenset({"ResourceNotFoundException"}),
+    ("shield", "DescribeEmergencyContactSettings"): frozenset({"ResourceNotFoundException"}),
+    ("config", "DescribeConfigurationRecorderStatus"): frozenset(
+        {"NoSuchConfigurationRecorderException"}
+    ),
+    # Macie off in a region: the exporter's own "Not Enabled" signal (modeled error).
+    ("macie2", "GetMacieSession"): frozenset({"ResourceNotFoundException"}),
+    # Security Hub off in a region: the exporter's gate. Scoped to DescribeHub so
+    # a real InvalidAccessException on a data call stays a failure (aws-py review).
+    ("securityhub", "DescribeHub"): frozenset(
+        {"InvalidAccessException", "SubscriptionRequiredException"}
+    ),
+    # Permission set with no inline policy / no permissions boundary.
+    ("sso-admin", "GetInlinePolicyForPermissionSet"): frozenset({"ResourceNotFoundException"}),
+    ("sso-admin", "GetPermissionsBoundaryForPermissionSet"): frozenset(
+        {"ResourceNotFoundException"}
+    ),
+}
+
+# boto3 service name -> error codes meaning "service not enabled or subscribed".
+_LEDGER_EXPECTED_BY_SERVICE: dict[str, frozenset[str]] = {
+    "health": frozenset({"SubscriptionRequiredException"}),
+    "support": frozenset({"SubscriptionRequiredException"}),
+    "compute-optimizer": frozenset({"OptInRequiredException"}),
+    "organizations": frozenset({"AWSOrganizationsNotInUseException"}),
+}
+
+# (boto3 service name, error code, lower-case message phrase): a generic code
+# whose message says the service is simply not turned on.
+_LEDGER_EXPECTED_MESSAGES: tuple[tuple[str, str, str], ...] = (
+    ("macie2", "AccessDeniedException", "macie is not enabled"),
+)
+
+_ledger_lock = threading.Lock()
+_ledger_local = threading.local()
+# Keyed by (scope, code) so a call that fails on every page or every resource
+# is listed once, with a count.
+_ledger_failures: dict[tuple[str, str], dict[str, Any]] = {}
+_ledger_denied_regions: set[str] = set()
+# SCP-denied calls, held until flush: (scope, region, error).
+_ledger_denied_calls: list[tuple[str, str, str]] = []
+# (service, region) pairs where at least one call succeeded. An SCP deny in a
+# region where other calls worked is an action-level deny: data is missing, so
+# it is a failure. Only a region where nothing worked is a denied region (#312).
+_ledger_ok_regions: set[tuple[str, str]] = set()
+_ledger_markers: list[str] = []
+# The code the exporter asked to exit with, captured by the sys.exit shim.
+_ledger_requested_exit: Optional[Any] = None
+_ledger_account_name: Optional[str] = None
+_ledger_enforced = False
+
+
+@contextmanager
+def suppress_failure_ledger():
+    """
+    Do not record AWS call failures raised inside this block (this thread only).
+
+    For deliberate probes whose failure is an answer, not a gap (for example a
+    region lookup with a fallback). Never wrap a call whose result goes into an
+    export with this.
+    """
+    previous = getattr(_ledger_local, "suppressed", False)
+    _ledger_local.suppressed = True
+    try:
+        yield
+    finally:
+        _ledger_local.suppressed = previous
+
+
+def record_collection_failure(scope: str, error: str, code: str = "") -> None:
+    """
+    Add one failure to the ledger.
+
+    ``scope`` names what failed (``"guardduty:ListFindings (us-east-1)"``,
+    ``"save account-ec2-export.xlsx"``); ``error`` is the reason. Repeats of the
+    same scope and code are counted, not listed again. Library code: records
+    only, never prints or exits.
+    """
+    if getattr(_ledger_local, "suppressed", False):
+        return
+    key = (scope, code)
+    with _ledger_lock:
+        entry = _ledger_failures.get(key)
+        if entry is None:
+            _ledger_failures[key] = {"scope": scope, "code": code, "error": error, "count": 1}
+        else:
+            entry["count"] += 1
+
+
+def get_recorded_failures() -> list[dict[str, Any]]:
+    """Return a snapshot of the ledger: ``{"scope", "code", "error", "count"}`` dicts."""
+    with _ledger_lock:
+        return [dict(entry) for entry in _ledger_failures.values()]
+
+
+def reset_failure_ledger() -> None:
+    """Clear the ledger (failures, SCP-denied regions, written markers)."""
+    global _ledger_account_name
+    with _ledger_lock:
+        _ledger_failures.clear()
+        _ledger_denied_regions.clear()
+        _ledger_denied_calls.clear()
+        _ledger_ok_regions.clear()
+        _ledger_markers.clear()
+        _ledger_account_name = None
+
+
+def classify_api_error(
+    service: str, operation: str, code: str, message: str, alt_code: str = ""
+) -> str:
+    """
+    Classify one failed AWS call for the ledger.
+
+    Returns ``"denied"`` for an explicit SCP deny (listed in the run report's
+    ``Regions Denied by SCP`` column, #312), ``"expected"`` for a response that
+    means "not configured" or "not enabled", and ``"failure"`` for everything
+    else. ``alt_code`` is the second code a query-compatible JSON service
+    returns (``QueryErrorCode``); either code can match.
+    """
+    message_l = " ".join(str(message or "").lower().split())
+    codes = [c for c in (code, alt_code) if c]
+    if any(c.lower() in _AUTHZ_DENIED_CODES for c in codes) and _SCP_EXPLICIT_DENY_PHRASE in message_l:
+        return "denied"
+    by_op = _LEDGER_EXPECTED_BY_OPERATION.get((service, operation), frozenset())
+    by_service = _LEDGER_EXPECTED_BY_SERVICE.get(service, frozenset())
+    if any(c in by_op or c in by_service for c in codes):
+        return "expected"
+    for svc, expected_code, phrase in _LEDGER_EXPECTED_MESSAGES:
+        if service == svc and expected_code in codes and phrase in message_l:
+            return "expected"
+    return "failure"
+
+
+# A real region name ("us-east-1", "us-gov-west-1"), as opposed to an endpoint
+# key such as "aws-global".
+_REGION_NAME_RE = re.compile(r"^[a-z]{2}(-[a-z]+)+-\d+$")
+
+
+def _ledger_scope(service: str, operation: str, region: Optional[str]) -> str:
+    return f"{service}:{operation} ({region or 'global'})"
+
+
+@functools.lru_cache(maxsize=512)
+def _service_offered_in_region(service: str, region: Optional[str]) -> bool:
+    """
+    True unless botocore's bundled endpoint data says ``service`` has no
+    endpoint in ``region``. A service with a global (non-regional) endpoint is
+    offered everywhere in its partition; Health, for example, lists only one
+    region but serves every region through ``global.health``. Unknown cases
+    count as offered, so a connection failure there stays a failure.
+    """
+    if not region:
+        return True
+    try:
+        session = boto3.session.Session()
+        partition = session.get_partition_for_region(region)
+        regions = session.get_available_regions(
+            service, partition_name=partition, allow_non_regional=True
+        )
+    except Exception:  # noqa: BLE001
+        return True
+    if not regions or region in regions:
+        return True
+    # Non-regional keys ("aws-global", "aws-us-gov-global", ...) mean one
+    # endpoint for the whole partition.
+    return any(not _REGION_NAME_RE.match(r) for r in regions)
+
+
+def _attach_failure_ledger(client: BaseClient, service: str) -> None:
+    """Register the ledger's botocore handlers on one client."""
+    region = getattr(client.meta, "region_name", None)
+
+    def _after_call(http_response=None, parsed=None, model=None, **kwargs):
+        status = getattr(http_response, "status_code", 200)
+        if status is None or status < 300:
+            with _ledger_lock:
+                _ledger_ok_regions.add((service, region or "global"))
+            return
+        error = (parsed or {}).get("Error", {}) if isinstance(parsed, dict) else {}
+        # Classify on Code, the value ClientError and is_scp_denied_error see;
+        # QueryErrorCode (query-compatible JSON services) can match too.
+        code = str(error.get("Code") or status)
+        alt_code = str(error.get("QueryErrorCode") or "")
+        message = str(error.get("Message") or "")
+        operation = getattr(model, "name", "") or str(kwargs.get("event_name", "")).split(".")[-1]
+        _ledger_record_api_error(service, operation, region, code, message, alt_code)
+
+    def _after_call_error(exception=None, **kwargs):
+        operation = str(kwargs.get("event_name", "")).split(".")[-1]
+        if exception is not None:
+            # aws_error_handler must not record this a second time.
+            with contextlib.suppress(AttributeError):
+                exception._stratusscan_ledger_seen = True
+        # Only a failed connection (DNS, refused) to a service with no endpoint
+        # in this region is "not offered". A timeout means the host exists.
+        if isinstance(exception, EndpointConnectionError) and not isinstance(
+            exception, ConnectTimeoutError
+        ) and not _service_offered_in_region(service, region):
+            return
+        code = type(exception).__name__ if exception is not None else "Error"
+        _ledger_record_api_error(service, operation, region, code, str(exception))
+
+    client.meta.events.register("after-call", _after_call)
+    client.meta.events.register("after-call-error", _after_call_error)
+
+
+def _ledger_record_api_error(
+    service: str,
+    operation: str,
+    region: Optional[str],
+    code: str,
+    message: str,
+    alt_code: str = "",
+) -> None:
+    if getattr(_ledger_local, "suppressed", False):
+        return
+    kind = classify_api_error(service, operation, code, message, alt_code)
+    if kind == "expected":
+        return
+    scope = _ledger_scope(service, operation, region)
+    error = f"{code}: {message}".strip()
+    if kind == "denied":
+        # Decided at flush: denied region, or action-level deny (a failure).
+        with _ledger_lock:
+            _ledger_denied_calls.append((scope, f"{service}|{region or 'global'}", error))
+        return
+    record_collection_failure(scope, error, code)
+
+
+def _note_export_account(account_name: str) -> None:
+    """Remember the account name of the current export, for the exit-time marker."""
+    global _ledger_account_name
+    if account_name:
+        _ledger_account_name = account_name
+
+
+def _is_exporter_process() -> bool:
+    """True when the main script is ``scripts/<name>_export.py`` of this checkout."""
+    try:
+        main = Path(sys.argv[0]).resolve() if sys.argv and sys.argv[0] else None
+    except (OSError, ValueError):
+        return False
+    if main is None or not main.name.endswith("_export.py"):
+        return False
+    return main.parent == Path(__file__).resolve().parent / "scripts"
+
+
+def enable_failure_ledger_enforcement() -> None:
+    """
+    Enforce the ledger at process exit. Called by :func:`setup_logging` in
+    exporter processes; registers the exit hook once.
+    """
+    global _ledger_enforced
+    if _ledger_enforced:
+        return
+    _ledger_enforced = True
+    import atexit
+
+    # Record the code the exporter exits with, so the exit hook keeps a
+    # non-zero one (10/11 are menu navigation) instead of replacing it with 1.
+    original_exit = sys.exit
+
+    def _exit_shim(code: Any = None) -> None:
+        global _ledger_requested_exit
+        _ledger_requested_exit = code
+        original_exit(code)
+
+    sys.exit = _exit_shim
+    atexit.register(_enforce_failure_ledger)
+
+
+def _ledger_marker_account() -> str:
+    account = os.environ.get("STRATUSSCAN_ACCOUNT_NAME", "").strip() or _ledger_account_name
+    if not account and _account_info_cache is not None:
+        account = _account_info_cache[1]
+    return sanitize_filename_component(account or "UNKNOWN-ACCOUNT")
+
+
+def _ledger_resource_slug() -> str:
+    stem = Path(sys.argv[0]).stem if sys.argv and sys.argv[0] else "export"
+    if stem.endswith("_export"):
+        stem = stem[: -len("_export")]
+    return stem.replace("_", "-") or "export"
+
+
+def flush_failure_ledger() -> bool:
+    """
+    Write what the ledger holds: a ``policy_denied`` manifest record for
+    SCP-denied regions, and, when any failure was recorded, the FAILED marker
+    (extending one this process already wrote) plus a ``failed`` manifest
+    record. Clears what it wrote. Returns True when failures were written.
+    """
+    with _ledger_lock:
+        denied_calls = list(_ledger_denied_calls)
+        ok_regions = {f"{svc}|{reg}" for svc, reg in _ledger_ok_regions}
+        _ledger_denied_calls.clear()
+    # An SCP deny where other calls on that service and region worked denied
+    # one action, not the region: that sheet is missing, so it is a failure.
+    for scope, key, error in denied_calls:
+        if key in ok_regions:
+            record_collection_failure(scope, f"{error} (action denied by SCP)", "SCPDenied")
+        else:
+            with _ledger_lock:
+                _ledger_denied_regions.add(key.split("|", 1)[1])
+    with _ledger_lock:
+        failures = [dict(entry) for entry in _ledger_failures.values()]
+        denied = sorted(_ledger_denied_regions)
+        markers = list(_ledger_markers)
+        _ledger_failures.clear()
+        _ledger_denied_regions.clear()
+
+    resource = _ledger_resource_slug()
+    if denied:
+        _record_run_manifest(resource, 0, "policy_denied", None, denied_regions=denied)
+    if not failures:
+        return False
+
+    scopes = []
+    for entry in failures:
+        suffix = f" (x{entry['count']})" if entry["count"] > 1 else ""
+        scopes.append((entry["scope"], f"{entry['error']}{suffix}"))
+
+    log_error(
+        f"{resource}: {len(failures)} AWS call(s) or step(s) FAILED. "
+        "Exported data is INCOMPLETE."
+    )
+    appended = False
+    if markers:
+        try:
+            lines = ["", "AWS CALLS AND STEPS THAT FAILED IN THIS RUN:"]
+            lines += [f"  - {scope}: {error}" for scope, error in scopes]
+            with open(markers[-1], "a", encoding="utf-8") as fh:
+                fh.write("\n".join(lines) + "\n")
+            appended = True
+        except OSError as e:
+            log_error("Could not extend failure marker", e)
+    if not appended:
+        write_failure_marker(_ledger_marker_account(), resource, scopes)
+    _record_run_manifest(
+        resource, 0, "failed", None,
+        failures=[f"{scope}: {error}" for scope, error in scopes],
+    )
+    return True
+
+
+def _enforce_failure_ledger() -> None:
+    """
+    Exit hook for exporter processes: flush the ledger and, if anything failed,
+    end the process with exit code 1.
+
+    ``atexit`` handlers cannot change the exit status with ``sys.exit``, so this
+    flushes logging and stdio and calls ``os._exit(1)``. When the exporter
+    itself asked for a non-zero code (``sys.exit(1)``, or 10/11 for menu
+    navigation), the marker and manifest are still written and that code is
+    kept.
+    """
+    try:
+        failed = flush_failure_ledger()
+    except Exception as e:  # noqa: BLE001
+        logging.getLogger("stratusscan").error("Failure ledger flush failed: %s", e)
+        failed = True
+    if not failed:
+        return
+    requested = _ledger_requested_exit
+    if requested not in (None, 0):
+        return
+    try:
+        sys.stdout.flush()
+        sys.stderr.flush()
+    except Exception:  # noqa: BLE001
+        pass
+    logging.shutdown()
+    os._exit(1)
 
 
 # ---------------------------------------------------------------------------
@@ -4579,7 +5074,11 @@ def get_boto3_client(
 
     config = Config(**config_kwargs)
 
-    return session.client(service, config=config, **kwargs)
+    client = session.client(service, config=config, **kwargs)
+    # Every failed call on this client is recorded, whatever the caller does
+    # with the exception (#324).
+    _attach_failure_ledger(client, service)
+    return client
 
 
 # ---------------------------------------------------------------------------

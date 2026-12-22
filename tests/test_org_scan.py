@@ -129,7 +129,8 @@ def org_env(tmp_path, monkeypatch):
     out_dir = tmp_path / "output"
     out_dir.mkdir()
 
-    monkeypatch.setattr(utils, "validate_aws_credentials", lambda: (True, "111111111111", "AUDIT"))
+    # Real contract: (ok, account_id, error_message) (#324, review T1/M1).
+    monkeypatch.setattr(utils, "validate_aws_credentials", lambda: (True, "111111111111", None))
     monkeypatch.setattr(utils, "detect_partition", lambda *a, **k: "aws")
     monkeypatch.setattr(utils, "get_scripts_dir", lambda: scripts_dir)
     monkeypatch.setattr(utils, "get_output_dir", lambda: out_dir)
@@ -159,7 +160,8 @@ class TestRunOrgAudit:
         out_dir = org_env
         with pytest.raises(SystemExit) as exc:
             stratusscan._run_org_audit("us-east-1", "local", "ScanRole", None)
-        assert exc.value.code == 0  # at least one account scanned
+        # Prod scanned, Dev ROLE FAILED: partial, not clean (#324).
+        assert exc.value.code == utils.EXIT_PARTIAL
 
         # Prod (assumable) got a per-account run report; Dev (role failed) did not.
         prod_reports = list(out_dir.glob("Prod-222222222222-audit-run-report*.xlsx"))
@@ -174,6 +176,12 @@ class TestRunOrgAudit:
         assert rows["Prod"]["Status"] == utils.ACCOUNT_STATUS_SCANNED
         assert rows["Prod"]["Total Assets"] == 7
         assert rows["Dev"]["Status"] == utils.ACCOUNT_STATUS_ROLE_FAILED
+
+    def test_every_account_scanned_exits_zero(self, org_env, monkeypatch):
+        monkeypatch.setattr(utils, "verify_assume_role", lambda role_arn, region_name=None: (True, None))
+        with pytest.raises(SystemExit) as exc:
+            stratusscan._run_org_audit("us-east-1", "local", "ScanRole", None)
+        assert exc.value.code == utils.EXIT_OK
 
     def test_all_role_failed_exits_one(self, org_env, monkeypatch):
         monkeypatch.setattr(utils, "verify_assume_role", lambda role_arn, region_name=None: (False, "AccessDenied"))

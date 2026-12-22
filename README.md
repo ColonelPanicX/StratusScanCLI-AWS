@@ -215,7 +215,30 @@ If you scan a denied region anyway, the run still completes. A region is treated
 - Any other error stays `FAILED`: a plain `AccessDenied` (a missing IAM permission, for example) or any error in an allowed region.
 - If every requested region is denied, nothing was scanned, so the exporter reports `FAILED`.
 
-Only exporters that scan regions through `utils.scan_regions_concurrent(collect_failures=True)` get this handling. Exporters that call global or single-region APIs report their own failures as before. Run through Smart Scan, a denied region is logged but not listed, because only the run report reads the manifest.
+This applies to every AWS call an exporter makes, through the shared client (see Failures and Exit Codes below): an SCP-denied call in any sheet adds its region to **Regions Denied by SCP** and is not counted as a failure. Run through Smart Scan, a denied region is logged but not listed, because only the run report reads the manifest.
+
+### Failures and Exit Codes
+
+An export is either complete or marked as failed. Every AWS client an exporter uses records each failed call, whichever sheet it was for and whether or not the exporter's own code caught the error. A failed save or S3 upload is recorded too. If anything was recorded, the exporter:
+
+- writes `{ACCOUNT}-{resource}-FAILED-{MM.DD.YYYY}.txt` in the output folder, listing each failed call (for example `guardduty:ListFindings (us-east-1): AccessDeniedException: ...`) or step,
+- shows as `FAILED` in the run report, with the failed calls in **Detail**,
+- exits with code 1.
+
+The workbook it wrote, if any, is kept: it holds what could be read, and the marker says what is missing.
+
+Some errors are AWS's way of saying "nothing is configured here", and they are not failures: a bucket with no bucket policy (`NoSuchBucketPolicy`), an IAM user with no console password (`NoSuchEntity` from `GetLoginProfile`), Security Hub or Macie not enabled, no Business Support plan for Health, and a service that has no endpoint in a region. The full list is `_LEDGER_EXPECTED_BY_OPERATION` and its neighbors in `utils.py`. Any other error counts as a failure, even when that makes a run report failures it can't fix: a gap that looks like an empty result is worse.
+
+Exit codes for `--run-all`, `--org-scan` and the resource bundles:
+
+| Code | Meaning |
+|---|---|
+| `0` | Nothing failed. Every exporter is `OK`, `EMPTY` or `NO OUTPUT`; an account with nothing in it exits 0 |
+| `1` | Could not run (credentials, no exporters, Organizations not readable), or nothing succeeded |
+| `2` | `--output s3` with no bucket configured |
+| `3` | Partial: at least one exporter failed, or (`--org-scan`) at least one account's scan role could not be assumed, and the rest succeeded |
+
+A single exporter run directly exits 0 when complete and non-zero when anything failed.
 
 ### Output Archives
 

@@ -394,6 +394,7 @@ def run_bundle(
     # ── Summary ───────────────────────────────────────────────────────────
     print_summary(category_name, results, zip_path)
 
-    # Exit non-zero if every sub-script failed so the orchestrator surfaces it
-    if not any(r.success for r in results):
-        sys.exit(1)
+    # 0 if every sub-script succeeded, 3 if some failed, 1 if all did (#324).
+    code = utils.headless_exit_code(len(results), sum(1 for r in results if not r.success))
+    if code != utils.EXIT_OK:
+        sys.exit(code)

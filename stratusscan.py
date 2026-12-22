@@ -1377,8 +1377,9 @@ def _run_full_audit(regions_arg, output) -> None:
 
         stratusscan --run-all --output s3 --regions us-east-1,us-west-2
 
-    Exits: 1 on credential failure or zero successful exporters, 2 on
-    --output s3 with no bucket, 0 otherwise.
+    Exits (#324): 0 when no exporter failed (OK, EMPTY or NO OUTPUT), 3 when
+    some failed, 1 on credential failure or when every exporter failed, 2 on
+    --output s3 with no bucket.
     """
     print("\nStratusScanCLI-AWS — full audit run")
     print("=" * 60)
@@ -1386,11 +1387,12 @@ def _run_full_audit(regions_arg, output) -> None:
     # Headless: never prompt; a below-floor SDK is logged with the fix (#213).
     utils.ensure_sdk_floor(allow_prompt=False)
 
-    ok, account_id, account_name = utils.validate_aws_credentials()
+    ok, account_id, cred_error = utils.validate_aws_credentials()
     if not ok:
-        utils.log_error("Full audit: AWS credentials not found or invalid")
+        utils.log_error(f"Full audit: AWS credentials not found or invalid: {cred_error}")
         print("  [x] AWS credentials: not found or invalid")
-        sys.exit(1)
+        sys.exit(utils.EXIT_FATAL)
+    account_name = utils.get_account_name(account_id, default=f"AWS-ACCOUNT-{account_id}")
     print(f"  Account: {account_name} ({account_id})")
 
     regions = [r.strip() for r in regions_arg.split(",") if r.strip()] if regions_arg else None
@@ -1430,7 +1432,7 @@ def _run_full_audit(regions_arg, output) -> None:
     print(f"  Run report    : {report_location}")
     print("=" * 60)
 
-    sys.exit(0 if results and (c["ok"] + c["scp_denied"]) > 0 else 1)
+    sys.exit(utils.headless_exit_code(len(results), c["failed"]))
 
 
 def _run_org_audit(regions_arg, output, scan_role, exclude_arg) -> None:
@@ -1444,8 +1446,10 @@ def _run_org_audit(regions_arg, output, scan_role, exclude_arg) -> None:
 
     Accounts whose scan role cannot be assumed are skipped and recorded as
     ROLE FAILED in the summary (the StackSet may still be rolling out) — the run
-    is not aborted. Exits: 1 on credential / enumeration failure or zero
-    accounts scanned, 2 on --output s3 with no bucket, 0 otherwise.
+    is not aborted. Exits (#324): 0 when every account was scanned and no
+    exporter failed, 3 when any account was ROLE FAILED or any exporter
+    failed, 1 on credential / enumeration failure or when nothing succeeded,
+    2 on --output s3 with no bucket.
     """
     print("\nStratusScanCLI-AWS — organization audit run")
     print("=" * 60)
@@ -1453,11 +1457,12 @@ def _run_org_audit(regions_arg, output, scan_role, exclude_arg) -> None:
     # Headless: never prompt; a below-floor SDK is logged with the fix (#213).
     utils.ensure_sdk_floor(allow_prompt=False)
 
-    ok, account_id, account_name = utils.validate_aws_credentials()
+    ok, account_id, cred_error = utils.validate_aws_credentials()
     if not ok:
-        utils.log_error("Org audit: AWS credentials not found or invalid")
+        utils.log_error(f"Org audit: AWS credentials not found or invalid: {cred_error}")
         print("  [x] AWS credentials: not found or invalid")
-        sys.exit(1)
+        sys.exit(utils.EXIT_FATAL)
+    account_name = utils.get_account_name(account_id, default=f"AWS-ACCOUNT-{account_id}")
     print(f"  Audit account: {account_name} ({account_id})")
 
     regions = [r.strip() for r in regions_arg.split(",") if r.strip()] if regions_arg else None
@@ -1551,7 +1556,13 @@ def _run_org_audit(regions_arg, output, scan_role, exclude_arg) -> None:
     print(f"  Org summary     : {summary_loc}")
     print("=" * 60)
 
-    sys.exit(0 if n_scanned > 0 else 1)
+    # Partial if any account could not be scanned or any exporter failed in a
+    # scanned one; fatal only if nothing at all succeeded.
+    n_exporters = sum(s["exporters"] for s in summaries)
+    n_failed = sum(s["failed"] for s in summaries)
+    if n_scanned == 0 or n_failed >= n_exporters:
+        sys.exit(utils.EXIT_FATAL)
+    sys.exit(utils.EXIT_PARTIAL if (n_role_failed or n_failed) else utils.EXIT_OK)
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -1614,13 +1625,14 @@ def _run_dry_run() -> None:
     print("\nStratusScanCLI-AWS — dry run")
     print("=" * 60)
 
-    ok, account_id, account_name = utils.validate_aws_credentials()
+    ok, account_id, _cred_error = utils.validate_aws_credentials()
     if not ok:
         print("  [✗] AWS credentials: not found or invalid")
         print("\nDry run failed. Configure credentials before running.")
         sys.exit(1)
 
     print("  [✓] AWS credentials: valid")
+    account_name = utils.get_account_name(account_id, default=f"AWS-ACCOUNT-{account_id}")
     print(f"  [✓] Account: {account_name} ({account_id})")
 
     partition = utils.detect_partition()
