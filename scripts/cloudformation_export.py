@@ -43,14 +43,26 @@ args = utils.parse_script_args("Export CloudFormation stacks and resources to Ex
 def _build_stack_row(stack: dict, region: str) -> dict[str, Any]:
     """Build a single CloudFormation stack export row from a describe_stacks entry."""
     # Extract parameters
+    # DescribeStacks already masks NoEcho parameter values with asterisks; a
+    # parameter whose name says it holds a secret is masked too, because a
+    # plaintext one is not NoEcho-protected (X-H27). The name and the fact that
+    # it exists stay in the row.
     parameters = []
     for param in stack.get('Parameters', []):
-        parameters.append(f"{param.get('ParameterKey')}={param.get('ParameterValue')}")
+        key = param.get('ParameterKey')
+        value = param.get('ParameterValue')
+        if utils.is_sensitive_key(key) and value not in (None, ''):
+            value = utils.REDACTION_MASK
+        parameters.append(f"{key}={value}")
 
-    # Extract outputs
+    # Extract outputs (same name-based masking; outputs carry no NoEcho flag)
     outputs = []
     for output in stack.get('Outputs', []):
-        outputs.append(f"{output.get('OutputKey')}={output.get('OutputValue')}")
+        key = output.get('OutputKey')
+        value = output.get('OutputValue')
+        if utils.is_sensitive_key(key) and value not in (None, ''):
+            value = utils.REDACTION_MASK
+        outputs.append(f"{key}={value}")
 
     # Extract tags
     tags = []

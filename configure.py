@@ -640,9 +640,14 @@ def _run_s3_connectivity_test(config: dict):
 
     print(f"  Bucket: {bucket}")
     print(f"  Prefix: {prefix}")
+    print("\n  This test WRITES one small temporary object to the bucket (under a unique")
+    print("  random name that cannot replace an existing object) and then deletes it.")
+    if not utils.prompt_for_confirmation("  Write the temporary test object?", default=False):
+        print("\n  Skipped — nothing was written.")
+        return
     print("  Running HeadBucket → PutObject → DeleteObject ...\n")
 
-    result = utils.test_s3_connectivity(bucket, prefix)
+    result = utils.test_s3_connectivity(bucket, prefix, allow_write=True)
 
     if result.get("region"):
         print(f"  Region: {result['region']}")
@@ -653,6 +658,8 @@ def _run_s3_connectivity_test(config: dict):
             print(f"  ❌ {step['step']}")
             print(f"       {step['error']}")
 
+    if result.get("leftover_key"):
+        print(f"  ⚠  The test object could not be deleted; remove it by hand: {result['leftover_key']}")
     print()
     if result["ok"]:
         print("  ✅ S3 connectivity OK — exports will upload to this bucket.")
@@ -1116,6 +1123,14 @@ def manage_cross_account_roles(config: dict):
                     "\n❌ Invalid role ARN format. Expected:"
                     "\n   arn:aws:iam::<12-digit-id>:role/<role-name>"
                     "\n   arn:aws-us-gov:iam::<12-digit-id>:role/<role-name>"
+                )
+                input("Press Enter to continue...")
+                continue
+
+            if not utils.role_arn_matches_account(account_id, role_arn):
+                print(
+                    f"\n❌ The role ARN names account {role_arn.split(':')[4]}, "
+                    f"not {account_id}. The role must live in the account it scans."
                 )
                 input("Press Enter to continue...")
                 continue

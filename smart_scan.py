@@ -402,12 +402,19 @@ def _partition_records(records: list[dict]) -> tuple[list[dict], list[dict], lis
     missing: list[dict] = []
     files: list[Path] = []
     seen_files: set[str] = set()
+    # Session records come from a JSON file a user may have edited. Anything
+    # that resolves outside the output directory is never archived, and so
+    # never deleted after archiving (X-H29).
+    output_root = utils.get_output_dir()
 
     for rec in records:
         # Every file the run manifest reported for this exporter: the other CSV
         # sheets, and the FAILED marker of a partly failed exporter (#328).
         for extra in rec.get('output_files') or []:
             extra_path = Path(extra)
+            if not utils.path_is_within(extra_path, output_root):
+                utils.log_warning(f"Ignoring recorded output outside the output directory: {extra}")
+                continue
             if extra_path.exists() and str(extra_path) not in seen_files:
                 files.append(extra_path)
                 seen_files.add(str(extra_path))
@@ -423,6 +430,10 @@ def _partition_records(records: list[dict]) -> tuple[list[dict], list[dict], lis
 
         path = Path(out)
         name = path.name
+        if not utils.path_is_within(path, output_root):
+            utils.log_warning(f"Ignoring recorded output outside the output directory: {out}")
+            missing.append({**rec, 'reason': 'recorded output path is outside the output directory'})
+            continue
         if path.exists():
             if str(path) not in seen_files:
                 files.append(path)
@@ -637,21 +648,35 @@ def _resume_from_session(session_path: str) -> None:
     Skips service discovery entirely — uses the planned list from the session file.
     """
     import json
+    # The path arrives through an environment variable; it must name a session
+    # file inside the scan-sessions directory (X-H29).
+    sessions_dir = utils.get_output_dir() / "scan-sessions"
+    if not utils.path_is_within(session_path, sessions_dir):
+        print("\n  ❌ Refusing to resume: the session file is outside the scan-sessions directory.")
+        return
     try:
         session: dict = json.loads(Path(session_path).read_text(encoding="utf-8"))
-        session["_path"] = session_path
+        session["_path"] = str(Path(session_path).resolve())
     except Exception as exc:
         print(f"\n  ❌ Could not load session: {exc}")
         return
 
-    account_id = session.get("account_id") or ""
-    account_name = session.get("account_name") or ""
-    if not account_name:
-        account_id, account_name = utils.get_account_info()
+    # Resume only under the credentials that started the session (X-H28).
+    current_id, current_name = utils.get_account_info()
+    conflict = utils.session_account_conflict(session, current_id)
+    if conflict:
+        print(f"\n  ❌ Refusing to resume: {conflict}.")
+        print("     Start a new scan, or switch back to the original account's credentials.")
+        return
+    account_id = current_id
+    account_name = session.get("account_name") or current_name
 
     done_keys = {r["key"] for r in session.get("results", []) if r.get("status") == "success"}
     all_planned = {p["key"] for p in session.get("planned", [])}
-    remaining = all_planned - done_keys
+    bad = {k for k in all_planned if not utils.is_exporter_script_name(k)}
+    if bad:
+        print(f"\n  ⚠  Ignoring {len(bad)} planned entr(y/ies) that are not exporter filenames.")
+    remaining = {k for k in all_planned if k not in done_keys and k not in bad}
 
     n_done = len(done_keys)
     n_total = len(session.get("planned", []))
@@ -981,9 +1006,12 @@ def main() -> None:
     # Offer resume of an interrupted smart-scan session
     session: dict
     skip_scripts: Optional[set] = None
+    # Only a session recorded under this account is offered (X-H28); another
+    # account's interrupted scan stays untouched.
     interrupted_smart = [
         s for s in utils.get_interrupted_sessions()
         if s.get("scan_type") == "smart-scan"
+        and utils.session_account_conflict(s, account_id) is None
     ]
     if interrupted_smart and not utils.is_auto_run():
         prev = interrupted_smart[0]

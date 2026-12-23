@@ -15,6 +15,7 @@ Features:
 Output: Excel file with 5 worksheets
 """
 
+import hashlib
 import sys
 from datetime import datetime
 from pathlib import Path
@@ -329,6 +330,21 @@ def collect_resolvers(regions: list[str], apis: list[dict[str, Any]]) -> list[di
     return all_resolvers
 
 
+def _mask_api_key_id(raw_id: Any) -> tuple[str, str]:
+    """
+    Return (masked id, fingerprint) for an AppSync API key id.
+
+    The id of a da2 key doubles as the credential, so only its version prefix
+    (for example ``da2``) is kept, plus the first 8 hex characters of its
+    SHA-256 so two keys remain distinguishable without being usable.
+    """
+    if not raw_id or not isinstance(raw_id, str):
+        return 'N/A', 'N/A'
+    prefix = raw_id.split('-', 1)[0] if '-' in raw_id else ''
+    masked = f"{prefix}-{utils.REDACTION_MASK}" if prefix else utils.REDACTION_MASK
+    return masked, hashlib.sha256(raw_id.encode('utf-8')).hexdigest()[:8]
+
+
 @utils.aws_error_handler("Collecting AppSync API keys", default_return=[])
 def collect_api_keys(regions: list[str], apis: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Collect AppSync API key information from AWS regions."""
@@ -351,7 +367,10 @@ def collect_api_keys(regions: list[str], apis: list[dict[str, Any]]) -> list[dic
                     api_keys = page.get('apiKeys', [])
 
                     for key in api_keys:
-                        key_id = key.get('id', 'N/A')
+                        # The key id is the value sent in the x-api-key header, so it
+                        # is a usable credential and is never exported (X-H27). The
+                        # version prefix and a short fingerprint tell keys apart.
+                        key_id, key_fingerprint = _mask_api_key_id(key.get('id'))
                         description = key.get('description', 'N/A')
 
                         # Expiration
@@ -383,6 +402,7 @@ def collect_api_keys(regions: list[str], apis: list[dict[str, Any]]) -> list[dic
                             'Region': region,
                             'API Name': api_name,
                             'Key ID': key_id,
+                            'Key Fingerprint': key_fingerprint,
                             'Description': description,
                             'Status': status,
                             'Expires': expires_str,

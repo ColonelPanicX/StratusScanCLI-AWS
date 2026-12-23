@@ -185,7 +185,7 @@ class TestS3Connectivity:
     @mock_aws
     def test_full_roundtrip_ok(self):
         _make_bucket()
-        result = utils.test_s3_connectivity(BUCKET, "stratusscan/")
+        result = utils.test_s3_connectivity(BUCKET, "stratusscan/", allow_write=True)
         assert result["ok"] is True
         assert result["failed_step"] is None
         assert [s["step"] for s in result["steps"]] == ["HeadBucket", "PutObject", "DeleteObject"]
@@ -196,7 +196,7 @@ class TestS3Connectivity:
 
     @mock_aws
     def test_missing_bucket_fails_at_headbucket(self):
-        result = utils.test_s3_connectivity("no-such-bucket-zzz", "stratusscan/")
+        result = utils.test_s3_connectivity("no-such-bucket-zzz", "stratusscan/", allow_write=True)
         assert result["ok"] is False
         assert result["failed_step"] == "HeadBucket"
 

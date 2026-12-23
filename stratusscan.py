@@ -1037,7 +1037,16 @@ def _resume_org_scan_from_session(session: dict) -> None:
         return
 
     script_name = planned[0].get("script", "")
-    script_file = Path(__file__).parent / "scripts" / script_name
+    # The session file is editable JSON: accept a bare exporter filename that
+    # resolves inside scripts/ and nothing else (X-H29).
+    scripts_dir = Path(__file__).parent / "scripts"
+    script_file = scripts_dir / script_name
+    if not utils.is_exporter_script_name(script_name) or not utils.path_is_within(
+        script_file, scripts_dir
+    ):
+        print(f"\n  ❌ Session names an invalid script ({script_name!r}) — cannot resume.")
+        input("  Press Enter to return to menu...")
+        return
     if not script_file.exists():
         print(f"\n  ❌ Script {script_name} not found on disk — cannot resume.")
         input("  Press Enter to return to menu...")

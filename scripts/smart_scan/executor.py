@@ -108,14 +108,16 @@ class ScriptExecutor:
         Returns:
             Path to script, or None if not found
         """
-        # Check in scripts directory
-        script_path = self.scripts_dir / script_name
-        if script_path.exists():
-            return script_path
+        # A script name can come from a saved session file a user may have
+        # edited (X-H29): accept only a bare filename that resolves inside the
+        # scripts directory, never an absolute or traversing path.
+        if not utils.is_exporter_script_name(script_name):
+            utils.log_warning(f"Refusing script name that is not a bare filename: {script_name!r}")
+            return None
 
-        # Check if script_name is already a full path
-        if Path(script_name).exists():
-            return Path(script_name)
+        script_path = self.scripts_dir / script_name
+        if script_path.exists() and utils.path_is_within(script_path, self.scripts_dir):
+            return script_path
 
         utils.log_warning(f"Script not found: {script_name}")
         return None

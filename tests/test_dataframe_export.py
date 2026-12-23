@@ -209,8 +209,8 @@ class TestSanitizeForExport(unittest.TestCase):
         result = utils.sanitize_for_export(df)
 
         # Verify passwords are masked
-        self.assertIn('password***REDACTED***', result['Tags'].iloc[0])
-        self.assertIn('pwd***REDACTED***', result['Tags'].iloc[1])
+        self.assertIn('password=***REDACTED***', result['Tags'].iloc[0])
+        self.assertIn('pwd=***REDACTED***', result['Tags'].iloc[1])
         self.assertNotIn('secret123', result['Tags'].iloc[0])
         self.assertNotIn('mypassword', result['Tags'].iloc[1])
 

@@ -39,6 +39,7 @@ import subprocess
 import sys
 import threading
 import time
+import uuid
 import warnings
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import contextmanager
@@ -1396,6 +1397,9 @@ def save_dataframe_to_excel(df, filename: str, sheet_name: str = "Data", auto_ad
         # Prepare DataFrame if requested
         if prepare:
             df = prepare_dataframe_for_export(df)
+        # Every export passes through the secret redactor, whether or not the
+        # exporter asked for it (C-M10).
+        df = redact_frame(df)
 
         # Empty-export suppression + manifest accounting (applies to both formats)
         rows = int(len(df))
@@ -1486,6 +1490,8 @@ def save_multiple_dataframes_to_excel(dataframes_dict: dict[str, Any], filename:
                 sheet_name: prepare_dataframe_for_export(df)
                 for sheet_name, df in dataframes_dict.items()
             }
+
+        dataframes_dict = {name: redact_frame(df) for name, df in dataframes_dict.items()}
 
         # Per-sheet counts drive empty-suppression (skip only when ALL sheets are
         # empty) and the manifest's asset accounting.
@@ -1844,28 +1850,52 @@ def deliver_output(local_path: str) -> str:
     return uri if uri else local_path
 
 
+def _put_object_if_absent(client: BaseClient, bucket: str, key: str, body: bytes) -> None:
+    """
+    PutObject that S3 refuses with 412 when ``key`` already exists.
+
+    Same ``If-None-Match: *`` mechanism as :func:`_put_without_overwrite`; a
+    412 raises ``ClientError`` and nothing is written over the existing object.
+    """
+    client.meta.events.register(
+        "before-sign.s3.PutObject", _add_if_none_match, unique_id="stratusscan-if-none-match"
+    )
+    _s3_conditional_local.active = True
+    try:
+        client.put_object(Bucket=bucket, Key=key, Body=body)
+    finally:
+        _s3_conditional_local.active = False
+
+
 def test_s3_connectivity(
     bucket: str,
     prefix: str = "stratusscan/",
     region: Optional[str] = None,
+    allow_write: bool = False,
 ) -> dict[str, Any]:
     """
-    Run a full write roundtrip against a bucket and report which step failed.
+    Run a write roundtrip against a bucket and report which step failed.
 
-    Steps: ``HeadBucket`` → ``PutObject`` (probe file) → ``DeleteObject``
-    (cleanup). S3 permissions are notoriously fiddly, so each step's outcome is
-    captured individually with the verbatim boto3 error — no generic "failed"
-    messages. This is library code: it returns a structured result and never
-    prints; the CLI layer renders it.
+    This WRITES to the bucket, so it runs only when the caller passes
+    ``allow_write=True`` after the operator has agreed (North Star: no writes
+    without consent; X-H24). Steps: ``HeadBucket`` -> ``PutObject`` (probe
+    object) -> ``DeleteObject`` (cleanup). The probe key carries a random UUID
+    and the put is conditional (``If-None-Match: *``), so the probe can never
+    replace an existing object (X-H25); DeleteObject removes only the key this
+    call created. A failed probe is recorded in the failure ledger, and a probe
+    object that could not be removed is reported under ``leftover_key``. This
+    is library code: it returns a structured result and never prints.
 
     Args:
         bucket: Bucket to test.
         prefix: Key prefix the probe object is written under.
         region: Bucket region (resolved via GetBucketLocation if None).
+        allow_write: Must be True or no request is made.
 
     Returns:
         dict: ``{"ok": bool, "bucket": str, "region": str|None, "key": str,
-                 "steps": [{"step", "ok", "error"}], "failed_step": str|None}``
+                 "steps": [{"step", "ok", "error"}], "failed_step": str|None,
+                 "leftover_key": str|None}``
     """
     result: dict[str, Any] = {
         "ok": False,
@@ -1874,21 +1904,26 @@ def test_s3_connectivity(
         "key": None,
         "steps": [],
         "failed_step": None,
+        "leftover_key": None,
     }
 
-    if not bucket:
-        result["steps"].append(
-            {"step": "config", "ok": False, "error": "No bucket configured."}
-        )
-        result["failed_step"] = "config"
+    def _fail(step: str, error: str) -> dict[str, Any]:
+        result["steps"].append({"step": step, "ok": False, "error": error})
+        result["failed_step"] = step
+        record_collection_failure(f"s3 connectivity probe ({bucket}) {step}", error)
         return result
+
+    if not bucket:
+        return _fail("config", "No bucket configured.")
+    if not allow_write:
+        return _fail("consent", "The probe writes a temporary object; it was not authorized.")
 
     bootstrap = _s3_bootstrap_region()
     if region is None:
         region = _resolve_bucket_region(bucket, bootstrap) or bootstrap
     result["region"] = region
 
-    key = _build_s3_key(prefix, "stratusscan-connectivity-test.txt")
+    key = _build_s3_key(prefix, f"stratusscan-connectivity-test-{uuid.uuid4().hex}.txt")
     result["key"] = key
 
     def _run(step_name, fn) -> bool:
@@ -1897,27 +1932,23 @@ def test_s3_connectivity(
             result["steps"].append({"step": step_name, "ok": True, "error": None})
             return True
         except Exception as e:
-            result["steps"].append({"step": step_name, "ok": False, "error": str(e)})
-            result["failed_step"] = step_name
+            _fail(step_name, str(e))
             return False
 
     try:
         client = get_boto3_client("s3", region)
     except Exception as e:
-        result["steps"].append({"step": "client", "ok": False, "error": str(e)})
-        result["failed_step"] = "client"
-        return result
+        return _fail("client", str(e))
 
     if not _run("HeadBucket", lambda: client.head_bucket(Bucket=bucket)):
         return result
     if not _run(
         "PutObject",
-        lambda: client.put_object(
-            Bucket=bucket, Key=key, Body=b"stratusscan connectivity test"
-        ),
+        lambda: _put_object_if_absent(client, bucket, key, b"stratusscan connectivity test"),
     ):
         return result
     if not _run("DeleteObject", lambda: client.delete_object(Bucket=bucket, Key=key)):
+        result["leftover_key"] = key
         return result
 
     result["ok"] = True
@@ -3408,6 +3439,83 @@ def prepare_dataframe_for_export(
     return df_clean
 
 
+REDACTION_MASK = "***REDACTED***"
+
+# Key names whose value is a secret. A key matches when it ENDS in one of these
+# words (DBPassword, client_secret, ApiKey) so that SecretArn, TokenCount and
+# PasswordPolicy are left alone.
+_SENSITIVE_WORDS = (
+    r"password|passwd|pwd|passphrase|secret|token|credentials?|authorization|"
+    r"api[_-]?key|access[_-]?key|private[_-]?key|secret[_-]?key"
+)
+_SENSITIVE_KEY_RE = re.compile(rf"[\w.\-]*(?:{_SENSITIVE_WORDS})", re.IGNORECASE)
+# key (optional closing quote) separator value. The key must start at a word
+# boundary that is not preceded by ':' or '/', so ARN segments such as
+# ``arn:aws:secretsmanager:...:secret:name`` are never read as ``secret: name``.
+# The value is a quoted string (JSON) or a run up to whitespace, comma,
+# semicolon, ampersand, quote or closing bracket.
+_SENSITIVE_PAIR_RE = re.compile(
+    r"(?<![\w:/.\-])"
+    rf"(?P<key>[\w.\-]*?(?:{_SENSITIVE_WORDS}))"
+    r"(?P<q1>[\"']?)"
+    r"(?P<sep>\s*[:=]\s*)"
+    r"(?:(?P<qv>[\"'])(?P<v1>(?:\\.|(?!(?P=qv))[^\\])*)(?P=qv)"
+    r"|(?P<v2>[^\s,;&\"'}\])]+))",
+    re.IGNORECASE,
+)
+_REDACTION_PREFILTER = ("pass", "pwd", "secret", "token", "cred", "key", "authorization")
+_NON_SECRET_VALUES = frozenset({"", "null", "none", "true", "false", "n/a", REDACTION_MASK.lower()})
+
+
+def is_sensitive_key(name: object) -> bool:
+    """True when a key or parameter name ends in a secret-bearing word (X-H27, C-M10)."""
+    return isinstance(name, str) and _SENSITIVE_KEY_RE.fullmatch(name.strip()) is not None
+
+
+def redact_sensitive_text(value: str, mask: str = REDACTION_MASK) -> str:
+    """
+    Mask the value of every ``key=value``, ``key: value`` and JSON
+    ``"key": "value"`` pair whose key names a secret (C-M10).
+
+    Only the value is replaced; the key, separator and quoting stay, so JSON
+    remains valid JSON. ARNs, resource IDs and names are not touched because a
+    key must end in a secret word and be followed by a separator.
+    """
+    if not isinstance(value, str) or len(value) < 5:
+        return value
+    low = value.lower()
+    if not any(token in low for token in _REDACTION_PREFILTER):
+        return value
+
+    def _sub(m: "re.Match[str]") -> str:
+        raw = m.group("v1") if m.group("qv") else m.group("v2")
+        if raw.strip().lower() in _NON_SECRET_VALUES:
+            return m.group(0)
+        quote = m.group("qv") or ""
+        return f"{m.group('key')}{m.group('q1')}{m.group('sep')}{quote}{mask}{quote}"
+
+    return _SENSITIVE_PAIR_RE.sub(_sub, value)
+
+
+def redact_frame(df, mask: str = REDACTION_MASK):
+    """
+    Return a copy of ``df`` with secret values masked in every text cell.
+
+    Applied centrally by the ``save_*`` helpers so every export is covered,
+    whether or not the exporter called ``sanitize_for_export`` (C-M10).
+    """
+    if df is None or getattr(df, "empty", True):
+        return df
+    import pandas as pd
+
+    out = df.copy()
+    for col in out.columns:
+        series = out[col]
+        if pd.api.types.is_object_dtype(series) or pd.api.types.is_string_dtype(series):
+            out[col] = series.map(lambda v: redact_sensitive_text(v, mask) if isinstance(v, str) else v)
+    return out
+
+
 def sanitize_for_export(
     df,
     sensitive_patterns: Optional[list[str]] = None,
@@ -3450,17 +3558,15 @@ def sanitize_for_export(
     # Make a copy to avoid modifying the original
     df_sanitized = df.copy()
 
-    # Define default sensitive patterns if none provided
+    # Default: the shared key/value redactor (JSON, key=value, key: value).
+    # Caller-supplied patterns keep the legacy regex behavior below.
     if sensitive_patterns is None:
-        sensitive_patterns = [
-            r'(?i)(password|passwd|pwd)\s*[:=]\s*\S+',
-            r'(?i)(api[_-]?key|apikey)\s*[:=]\s*\S+',
-            r'(?i)(access[_-]?key|accesskey)\s*[:=]\s*\S+',
-            r'(?i)(secret[_-]?key|secretkey)\s*[:=]\s*\S+',
-            r'(?i)(token)\s*[:=]\s*\S+',
-            r'(?i)(credential|cred)\s*[:=]\s*\S+',
-            r'(?i)(auth)\s*[:=]\s*\S+',
-        ]
+        before = df_sanitized.copy()
+        df_sanitized = redact_frame(df_sanitized, mask_string)
+        changed = int((before != df_sanitized).to_numpy().sum()) if not before.empty else 0
+        if changed:
+            log_info(f"Sanitized {changed} cell(s) containing sensitive values")
+        return df_sanitized
 
     # Compile regex patterns for efficiency
     try:
@@ -4078,17 +4184,44 @@ _ROLE_ARN_RE = re.compile(
 )
 
 
+def role_arn_matches_account(account_id: str, role_arn: str) -> bool:
+    """
+    True when ``role_arn`` is a well-formed role ARN naming ``account_id`` (X-H32).
+
+    A mapping whose ARN names a different account would scan one account while
+    labeling the data as another, so every mapping is checked here.
+    """
+    if not isinstance(role_arn, str) or not _ROLE_ARN_RE.match(role_arn):
+        return False
+    return role_arn.split(":")[4] == account_id
+
+
 def get_cross_account_roles() -> dict[str, str]:
     """
     Return the cross_account_roles map from config (account_id → role_arn).
+
+    Entries whose role ARN names a different account than the key are dropped
+    with a warning (X-H32): a hand-edited config must not scan account B under
+    account A's name.
 
     Returns:
         Dict[str, str]: Mapping of account_id to role ARN. Empty dict if not configured.
     """
     _, cfg = get_config()
     roles = cfg.get("cross_account_roles", {})
+    result: dict[str, str] = {}
     # Filter comment keys — only return valid 12-digit account IDs
-    return {k: v for k, v in roles.items() if is_valid_aws_account_id(k)}
+    for k, v in roles.items():
+        if not is_valid_aws_account_id(k):
+            continue
+        if not role_arn_matches_account(k, v):
+            log_warning(
+                f"Ignoring cross-account role for {k}: the role ARN is malformed or "
+                "names a different account"
+            )
+            continue
+        result[k] = v
+    return result
 
 
 def add_cross_account_role(account_id: str, role_arn: str) -> bool:
@@ -4115,6 +4248,13 @@ def add_cross_account_role(account_id: str, role_arn: str) -> bool:
         log.error(
             "Invalid role ARN format: %s — expected arn:(aws|aws-us-gov):iam::<12-digit-id>:role/<name>",
             _scrub_log(role_arn),
+        )
+        return False
+
+    if not role_arn_matches_account(account_id, role_arn):
+        log.error(
+            "Role ARN account does not match target account %s — refusing the mapping",
+            _scrub_log(account_id),
         )
         return False
 
@@ -6725,6 +6865,58 @@ def _get_scan_sessions_dir() -> Path:
     sessions_dir = get_output_dir() / "scan-sessions"
     sessions_dir.mkdir(parents=True, exist_ok=True)
     return sessions_dir
+
+
+def path_is_within(path: object, root: object) -> bool:
+    """
+    True when ``path`` resolves to a location inside ``root`` (X-H29).
+
+    Both sides are resolved first, so ``..`` segments and symlinks cannot
+    escape. Used before any file taken from a saved session is archived or
+    deleted.
+    """
+    try:
+        resolved = Path(str(path)).resolve()
+        base = Path(str(root)).resolve()
+    except (OSError, RuntimeError, ValueError):
+        return False
+    return resolved == base or base in resolved.parents
+
+
+def is_exporter_script_name(name: object) -> bool:
+    """
+    True when ``name`` is a bare ``*.py`` filename (no directory part).
+
+    A session file is plain JSON a user can edit; a script name taken from it
+    must never be an absolute or traversing path (X-H29).
+    """
+    if not isinstance(name, str) or not name or name != name.strip():
+        return False
+    if name in (".", "..") or "/" in name or "\\" in name or "\x00" in name:
+        return False
+    return name.endswith(".py") and Path(name).name == name
+
+
+def session_account_conflict(session: dict, current_account_id: str) -> Optional[str]:
+    """
+    Return the reason a smart-scan session may not be resumed under the current
+    credentials, or None when it may (X-H28).
+
+    A session that never recorded an account ID cannot be verified, so it is
+    refused rather than trusted: resuming it could archive another account's
+    completed exports beside this account's new ones.
+    """
+    saved = session.get("account_id")
+    if not saved:
+        return "the session recorded no account ID, so it cannot be tied to this account"
+    if not current_account_id or current_account_id == "UNKNOWN":
+        return "the current account could not be determined"
+    if str(saved) != str(current_account_id):
+        return (
+            f"the session belongs to account {mask_account_id(str(saved))}, "
+            f"current credentials are for {mask_account_id(str(current_account_id))}"
+        )
+    return None
 
 
 def start_scan_session(scan_type: str, label: str, planned: list) -> dict:

@@ -231,7 +231,9 @@ class TestScanReport:
 
 class TestResumeUnion:
     def _session(self, tmp_path, results):
-        path = tmp_path / "scan-20260916-120000.json"
+        # Resume only loads session files from the scan-sessions directory (X-H29).
+        (tmp_path / "scan-sessions").mkdir(exist_ok=True)
+        path = tmp_path / "scan-sessions" / "scan-20260916-120000.json"
         session = {
             "session_id": "20260916-120000",
             "scan_type": "smart-scan",
@@ -333,6 +335,7 @@ class TestResumeUnion:
             return {"results": [FakeResult(script="s3_export.py", output_file=str(second))]}
 
         monkeypatch.setattr(cli, "execute_scripts", _fake_execute)
+        monkeypatch.setattr(utils, "get_account_info", lambda: ("123456789012", "ACCT"))
         monkeypatch.setattr(
             utils, "prompt_region_selection",
             lambda *a, **k: pytest.fail("resume must reuse the session's persisted regions"),
@@ -360,6 +363,7 @@ class TestResumeUnion:
             cli, "execute_scripts",
             lambda *a, **k: pytest.fail("nothing remained to execute"),
         )
+        monkeypatch.setattr(utils, "get_account_info", lambda: ("123456789012", "ACCT"))
 
         cli._resume_from_session(session["_path"])
 
