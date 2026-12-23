@@ -534,8 +534,9 @@ class TestBundledRdsSnapshot:
         assert provenance["generator"] == "tools/refresh_pricing.py"
 
     def test_both_partitions_are_pulled_separately(self, rds):
-        assert rds["provenance"]["regions"] == ["us-east-1", "us-gov-west-1"]
-        assert set(rds["provenance"]["feed_versions_by_region"]) == {"us-east-1", "us-gov-west-1"}
+        regions = rds["provenance"]["regions"]
+        assert {"us-east-1", "us-gov-west-1", "us-gov-east-1"} <= set(regions)
+        assert set(rds["provenance"]["feed_versions_by_region"]) == set(regions)
 
     def test_sql_server_enterprise_is_not_standard(self, rds):
         key = pricing_feed.rds_rate_key

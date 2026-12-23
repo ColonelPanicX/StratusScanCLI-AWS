@@ -1,0 +1,8 @@
+"FormatVersion","v1.0"
+"Disclaimer","This pricing list is for informational purposes only. All prices are subject to the additional terms included in the pricing pages on http://aws.amazon.com. All Free Tier prices are also subject to the terms included at https://aws.amazon.com/free/"
+"Publication Date","2026-12-11T18:36:04Z"
+"Version","20261211183604"
+"OfferCode","AmazonRedshift"
+"SKU","OfferTermCode","RateCode","TermType","PriceDescription","EffectiveDate","StartingRange","EndingRange","Unit","PricePerUnit","Currency","LeaseContractLength","PurchaseOption","OfferingClass","Product Family","serviceCode","Description","Location","Location Type","Instance Type","Current Generation","vCPU","Memory","Storage","I/O","Storage Media","usageType","operation","ConcurrencyScalingFreeUsage","ECU","Region Code","serviceName","Usage Family"
+"7YZABWV72Y6N9ZBS","JRTCKXETXF","7YZABWV72Y6N9ZBS.JRTCKXETXF.6YS6EN2CT7","OnDemand","$1.086 per Redshift RA3 ra3.xlplus Compute Node-hour (or partial hour) ","2026-11-01","0","Inf","Hrs","1.0860000000","USD","","","","Compute Instance","AmazonRedshift","","AWS GovCloud (US-West)","AWS Region","ra3.xlplus","Yes","4","32 GiB","32TB RMS","0.65 GB/s","","UGW1-Node:ra3.xlplus","RunComputeNode:0001","","12.375","us-gov-west-1","Amazon Redshift","RA3"
+"9CYQU34MWXQEG7VN","JRTCKXETXF","9CYQU34MWXQEG7VN.JRTCKXETXF.6YS6EN2CT7","OnDemand","$0.30 per Redshift Dense Compute dc2.large Compute Node-hour (or partial hour) ","2026-11-01","0","Inf","Hrs","0.3000000000","USD","","","","Compute Instance","AmazonRedshift","","AWS GovCloud (US-West)","AWS Region","dc2.large","Yes","2","15 GiB","0.16TB SSD","0.60 GB/s","","UGW1-Node:dc2.large","RunComputeNode:0001","","7","us-gov-west-1","Amazon Redshift","Dense Compute"

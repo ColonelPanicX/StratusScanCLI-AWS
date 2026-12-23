@@ -1,108 +1,157 @@
 {
-  "schema_version": "1.0.0",
-  "snapshot_date": "2026-03-05",
+  "schema_version": "3.0.0",
+  "source": "AWS Price List Bulk API public feed, offer AmazonRedshift",
+  "snapshot_date": "2026-12-23",
   "currency": "USD",
   "pricing_basis": "monthly",
-  "notes": "On-Demand hourly rates from AWS Pricing MCP. Monthly = hourly * 730. us-gov-west-1 rates included where available.",
-  "record_count": 6,
-  "generated_at": "2026-03-05",
-  "source": "AWS Pricing MCP (instances.for.business) — manual quarterly refresh",
+  "record_count": 10,
+  "provenance": {
+    "method": "aws-price-list-bulk-api",
+    "offer_code": "AmazonRedshift",
+    "dataset": "redshift",
+    "feed_version": "20261211183604",
+    "feed_versions_by_region": {
+      "af-south-1": "20261211183604",
+      "ap-east-1": "20261211183604",
+      "ap-east-2": "20261211183604",
+      "ap-northeast-1": "20261211183604",
+      "ap-northeast-2": "20261211183604",
+      "ap-northeast-3": "20261211183604",
+      "ap-south-1": "20261211183604",
+      "ap-south-2": "20261211183604",
+      "ap-southeast-1": "20261211183604",
+      "ap-southeast-2": "20261211183604",
+      "ap-southeast-3": "20261211183604",
+      "ap-southeast-4": "20261211183604",
+      "ap-southeast-5": "20261211183604",
+      "ap-southeast-6": "20261211183604",
+      "ap-southeast-7": "20261211183604",
+      "ca-central-1": "20261211183604",
+      "ca-west-1": "20261211183604",
+      "eu-central-1": "20261211183604",
+      "eu-central-2": "20261211183604",
+      "eu-north-1": "20261211183604",
+      "eu-south-1": "20261211183604",
+      "eu-south-2": "20261211183604",
+      "eu-west-1": "20261211183604",
+      "eu-west-2": "20261211183604",
+      "eu-west-3": "20261211183604",
+      "il-central-1": "20261211183604",
+      "me-central-1": "20261211183604",
+      "me-south-1": "20261211183604",
+      "mx-central-1": "20261211183604",
+      "sa-east-1": "20261211183604",
+      "sa-west-1": "20261211183604",
+      "us-east-1": "20261211183604",
+      "us-east-2": "20261211183604",
+      "us-gov-east-1": "20261211183604",
+      "us-gov-west-1": "20261211183604",
+      "us-west-1": "20261211183604",
+      "us-west-2": "20261211183604"
+    },
+    "feed_publication_date": "2026-12-11T18:36:04Z",
+    "retrieved_at": "2026-12-23T04:53:00Z",
+    "regions": [
+      "af-south-1",
+      "ap-east-1",
+      "ap-east-2",
+      "ap-northeast-1",
+      "ap-northeast-2",
+      "ap-northeast-3",
+      "ap-south-1",
+      "ap-south-2",
+      "ap-southeast-1",
+      "ap-southeast-2",
+      "ap-southeast-3",
+      "ap-southeast-4",
+      "ap-southeast-5",
+      "ap-southeast-6",
+      "ap-southeast-7",
+      "ca-central-1",
+      "ca-west-1",
+      "eu-central-1",
+      "eu-central-2",
+      "eu-north-1",
+      "eu-south-1",
+      "eu-south-2",
+      "eu-west-1",
+      "eu-west-2",
+      "eu-west-3",
+      "il-central-1",
+      "me-central-1",
+      "me-south-1",
+      "mx-central-1",
+      "sa-east-1",
+      "sa-west-1",
+      "us-east-1",
+      "us-east-2",
+      "us-gov-east-1",
+      "us-gov-west-1",
+      "us-west-1",
+      "us-west-2"
+    ],
+    "regions_not_published": [],
+    "regions_without_rows": {},
+    "feed_bytes_by_region": {
+      "af-south-1": 54397,
+      "ap-east-1": 58374,
+      "ap-east-2": 55925,
+      "ap-northeast-1": 59684,
+      "ap-northeast-2": 58032,
+      "ap-northeast-3": 58463,
+      "ap-south-1": 56817,
+      "ap-south-2": 54841,
+      "ap-southeast-1": 58634,
+      "ap-southeast-2": 58187,
+      "ap-southeast-3": 55491,
+      "ap-southeast-4": 54574,
+      "ap-southeast-5": 54725,
+      "ap-southeast-6": 13638,
+      "ap-southeast-7": 54708,
+      "ca-central-1": 57157,
+      "ca-west-1": 30014,
+      "eu-central-1": 56865,
+      "eu-central-2": 56585,
+      "eu-north-1": 58189,
+      "eu-south-1": 45288,
+      "eu-south-2": 56132,
+      "eu-west-1": 57462,
+      "eu-west-2": 57588,
+      "eu-west-3": 55837,
+      "il-central-1": 29920,
+      "me-central-1": 41154,
+      "me-south-1": 31756,
+      "mx-central-1": 53489,
+      "sa-east-1": 58103,
+      "sa-west-1": 28721,
+      "us-east-1": 58490,
+      "us-east-2": 58034,
+      "us-gov-east-1": 58624,
+      "us-gov-west-1": 58625,
+      "us-west-1": 57799,
+      "us-west-2": 58344
+    },
+    "sku_filters": {
+      "TermType": "OnDemand",
+      "Product Family": "Compute Instance",
+      "Unit": "Hrs",
+      "usageType": "^(?:[A-Z0-9]+-)?Node:(.+)$"
+    },
+    "hours_per_month": 730,
+    "generator": "tools/refresh_pricing.py",
+    "derived_values": "none",
+    "generator_sha256": "3f94b920a5bd7f790721be9841224dfe7427fe03617964e45f24b5b973b5a68e"
+  },
   "records": {
-    "dc2.large": {
-      "vcpu": 2,
-      "memory_gib": 15,
-      "storage": "160 GB NVMe-SSD",
-      "family": "Dense Compute",
-      "pricing": {
-        "us-east-1": {
-          "on_demand_hourly_usd": 0.25,
-          "on_demand_monthly_usd": 182.5
-        },
-        "us-gov-west-1": {
-          "on_demand_hourly_usd": 0.30,
-          "on_demand_monthly_usd": 219.0
-        }
-      }
-    },
-    "dc2.8xlarge": {
-      "vcpu": 32,
-      "memory_gib": 244,
-      "storage": "2.56 TB NVMe-SSD",
-      "family": "Dense Compute",
-      "pricing": {
-        "us-east-1": {
-          "on_demand_hourly_usd": 4.80,
-          "on_demand_monthly_usd": 3504.0
-        },
-        "us-gov-west-1": {
-          "on_demand_hourly_usd": 5.76,
-          "on_demand_monthly_usd": 4204.8
-        }
-      }
-    },
-    "ra3.large": {
-      "vcpu": 2,
-      "memory_gib": 16,
-      "storage": "8 TB RMS",
-      "family": "RA3 Managed Storage",
-      "pricing": {
-        "us-east-1": {
-          "on_demand_hourly_usd": 0.543,
-          "on_demand_monthly_usd": 396.39
-        },
-        "us-gov-west-1": {
-          "on_demand_hourly_usd": 0.543,
-          "on_demand_monthly_usd": 396.39
-        }
-      }
-    },
-    "ra3.xlplus": {
-      "vcpu": 4,
-      "memory_gib": 32,
-      "storage": "32 TB RMS",
-      "family": "RA3 Managed Storage",
-      "pricing": {
-        "us-east-1": {
-          "on_demand_hourly_usd": 1.086,
-          "on_demand_monthly_usd": 792.78
-        },
-        "us-gov-west-1": {
-          "on_demand_hourly_usd": 1.086,
-          "on_demand_monthly_usd": 792.78
-        }
-      }
-    },
-    "ra3.4xlarge": {
-      "vcpu": 12,
-      "memory_gib": 96,
-      "storage": "128 TB RMS",
-      "family": "RA3 Managed Storage",
-      "pricing": {
-        "us-east-1": {
-          "on_demand_hourly_usd": 3.26,
-          "on_demand_monthly_usd": 2379.8
-        },
-        "us-gov-west-1": {
-          "on_demand_hourly_usd": 3.26,
-          "on_demand_monthly_usd": 2379.8
-        }
-      }
-    },
-    "ra3.16xlarge": {
-      "vcpu": 48,
-      "memory_gib": 384,
-      "storage": "128 TB RMS",
-      "family": "RA3 Managed Storage",
-      "pricing": {
-        "us-east-1": {
-          "on_demand_hourly_usd": 13.04,
-          "on_demand_monthly_usd": 9519.2
-        },
-        "us-gov-west-1": {
-          "on_demand_hourly_usd": 13.04,
-          "on_demand_monthly_usd": 9519.2
-        }
-      }
-    }
+    "rg.large": {"vcpu":2,"memory_gib":16.0,"pricing":{"af-south-1":{"on_demand_hourly_usd":0.5005,"on_demand_monthly_usd":365.36},"ap-east-1":{"on_demand_hourly_usd":0.3801,"on_demand_monthly_usd":277.47},"ap-east-2":{"on_demand_hourly_usd":0.40257,"on_demand_monthly_usd":293.88},"ap-northeast-1":{"on_demand_hourly_usd":0.4473,"on_demand_monthly_usd":326.53},"ap-northeast-2":{"on_demand_hourly_usd":0.4473,"on_demand_monthly_usd":326.53},"ap-northeast-3":{"on_demand_hourly_usd":0.448,"on_demand_monthly_usd":327.04},"ap-south-1":{"on_demand_hourly_usd":0.4326,"on_demand_monthly_usd":315.8},"ap-south-2":{"on_demand_hourly_usd":0.4326,"on_demand_monthly_usd":315.8},"ap-southeast-1":{"on_demand_hourly_usd":0.4564,"on_demand_monthly_usd":333.17},"ap-southeast-2":{"on_demand_hourly_usd":0.4564,"on_demand_monthly_usd":333.17},"ap-southeast-3":{"on_demand_hourly_usd":0.4564,"on_demand_monthly_usd":333.17},"ap-southeast-4":{"on_demand_hourly_usd":0.4564,"on_demand_monthly_usd":333.17},"ap-southeast-5":{"on_demand_hourly_usd":0.41045,"on_demand_monthly_usd":299.63},"ap-southeast-7":{"on_demand_hourly_usd":0.41045,"on_demand_monthly_usd":299.63},"ca-central-1":{"on_demand_hourly_usd":0.4207,"on_demand_monthly_usd":307.11},"eu-central-1":{"on_demand_hourly_usd":0.4543,"on_demand_monthly_usd":331.64},"eu-central-2":{"on_demand_hourly_usd":0.4998,"on_demand_monthly_usd":364.85},"eu-north-1":{"on_demand_hourly_usd":0.399,"on_demand_monthly_usd":291.27},"eu-south-1":{"on_demand_hourly_usd":0.441,"on_demand_monthly_usd":321.93},"eu-south-2":{"on_demand_hourly_usd":0.4207,"on_demand_monthly_usd":307.11},"eu-west-1":{"on_demand_hourly_usd":0.4207,"on_demand_monthly_usd":307.11},"eu-west-2":{"on_demand_hourly_usd":0.4424,"on_demand_monthly_usd":322.95},"eu-west-3":{"on_demand_hourly_usd":0.4431,"on_demand_monthly_usd":323.46},"mx-central-1":{"on_demand_hourly_usd":0.39911,"on_demand_monthly_usd":291.35},"sa-east-1":{"on_demand_hourly_usd":0.6062,"on_demand_monthly_usd":442.53},"sa-west-1":{"on_demand_hourly_usd":0.41811,"on_demand_monthly_usd":305.22},"us-east-1":{"on_demand_hourly_usd":0.3801,"on_demand_monthly_usd":277.47},"us-east-2":{"on_demand_hourly_usd":0.3801,"on_demand_monthly_usd":277.47},"us-gov-east-1":{"on_demand_hourly_usd":0.3801,"on_demand_monthly_usd":277.47},"us-gov-west-1":{"on_demand_hourly_usd":0.3801,"on_demand_monthly_usd":277.47},"us-west-1":{"on_demand_hourly_usd":0.4207,"on_demand_monthly_usd":307.11},"us-west-2":{"on_demand_hourly_usd":0.3801,"on_demand_monthly_usd":277.47}},"storage":"1TB"},
+    "rg.12xlarge": {"vcpu":48,"memory_gib":384.0,"pricing":{"af-south-1":{"on_demand_hourly_usd":12.012,"on_demand_monthly_usd":8768.76},"ap-east-1":{"on_demand_hourly_usd":9.128,"on_demand_monthly_usd":6663.44},"ap-east-2":{"on_demand_hourly_usd":9.66861,"on_demand_monthly_usd":7058.09},"ap-northeast-1":{"on_demand_hourly_usd":10.7429,"on_demand_monthly_usd":7842.32},"ap-northeast-2":{"on_demand_hourly_usd":10.7429,"on_demand_monthly_usd":7842.32},"ap-northeast-3":{"on_demand_hourly_usd":10.745,"on_demand_monthly_usd":7843.85},"ap-south-1":{"on_demand_hourly_usd":10.3789,"on_demand_monthly_usd":7576.6},"ap-south-2":{"on_demand_hourly_usd":10.3789,"on_demand_monthly_usd":7576.6},"ap-southeast-1":{"on_demand_hourly_usd":10.9452,"on_demand_monthly_usd":7990.0},"ap-southeast-2":{"on_demand_hourly_usd":10.9452,"on_demand_monthly_usd":7990.0},"ap-southeast-3":{"on_demand_hourly_usd":10.7541,"on_demand_monthly_usd":7850.49},"ap-southeast-4":{"on_demand_hourly_usd":10.9452,"on_demand_monthly_usd":7990.0},"ap-southeast-5":{"on_demand_hourly_usd":9.85068,"on_demand_monthly_usd":7191.0},"ap-southeast-7":{"on_demand_hourly_usd":9.85068,"on_demand_monthly_usd":7191.0},"ca-central-1":{"on_demand_hourly_usd":10.101,"on_demand_monthly_usd":7373.73},"eu-central-1":{"on_demand_hourly_usd":10.9046,"on_demand_monthly_usd":7960.36},"eu-central-2":{"on_demand_hourly_usd":11.99506,"on_demand_monthly_usd":8756.39},"eu-north-1":{"on_demand_hourly_usd":9.5725,"on_demand_monthly_usd":6987.93},"eu-south-1":{"on_demand_hourly_usd":10.605,"on_demand_monthly_usd":7741.65},"eu-south-2":{"on_demand_hourly_usd":10.0968,"on_demand_monthly_usd":7370.66},"eu-west-1":{"on_demand_hourly_usd":10.0968,"on_demand_monthly_usd":7370.66},"eu-west-2":{"on_demand_hourly_usd":10.6218,"on_demand_monthly_usd":7753.91},"eu-west-3":{"on_demand_hourly_usd":10.626,"on_demand_monthly_usd":7756.98},"mx-central-1":{"on_demand_hourly_usd":9.5844,"on_demand_monthly_usd":6996.61},"sa-east-1":{"on_demand_hourly_usd":14.546,"on_demand_monthly_usd":10618.58},"sa-west-1":{"on_demand_hourly_usd":10.0408,"on_demand_monthly_usd":7329.78},"us-east-1":{"on_demand_hourly_usd":9.128,"on_demand_monthly_usd":6663.44},"us-east-2":{"on_demand_hourly_usd":9.128,"on_demand_monthly_usd":6663.44},"us-gov-east-1":{"on_demand_hourly_usd":9.128,"on_demand_monthly_usd":6663.44},"us-gov-west-1":{"on_demand_hourly_usd":9.128,"on_demand_monthly_usd":6663.44},"us-west-1":{"on_demand_hourly_usd":10.0968,"on_demand_monthly_usd":7370.66},"us-west-2":{"on_demand_hourly_usd":9.128,"on_demand_monthly_usd":6663.44}},"storage":"128TB"},
+    "rg.4xlarge": {"vcpu":16,"memory_gib":128.0,"pricing":{"af-south-1":{"on_demand_hourly_usd":4.004,"on_demand_monthly_usd":2922.92},"ap-east-1":{"on_demand_hourly_usd":3.04267,"on_demand_monthly_usd":2221.15},"ap-east-2":{"on_demand_hourly_usd":3.22224,"on_demand_monthly_usd":2352.24},"ap-northeast-1":{"on_demand_hourly_usd":3.58027,"on_demand_monthly_usd":2613.6},"ap-northeast-2":{"on_demand_hourly_usd":3.58027,"on_demand_monthly_usd":2613.6},"ap-northeast-3":{"on_demand_hourly_usd":3.584,"on_demand_monthly_usd":2616.32},"ap-south-1":{"on_demand_hourly_usd":3.45893,"on_demand_monthly_usd":2525.02},"ap-south-2":{"on_demand_hourly_usd":3.45893,"on_demand_monthly_usd":2525.02},"ap-southeast-1":{"on_demand_hourly_usd":3.6484,"on_demand_monthly_usd":2663.33},"ap-southeast-2":{"on_demand_hourly_usd":3.6484,"on_demand_monthly_usd":2663.33},"ap-southeast-3":{"on_demand_hourly_usd":3.6484,"on_demand_monthly_usd":2663.33},"ap-southeast-4":{"on_demand_hourly_usd":3.6484,"on_demand_monthly_usd":2663.33},"ap-southeast-5":{"on_demand_hourly_usd":3.28356,"on_demand_monthly_usd":2397.0},"ap-southeast-7":{"on_demand_hourly_usd":3.28356,"on_demand_monthly_usd":2397.0},"ca-central-1":{"on_demand_hourly_usd":3.36653,"on_demand_monthly_usd":2457.57},"eu-central-1":{"on_demand_hourly_usd":3.6344,"on_demand_monthly_usd":2653.11},"eu-central-2":{"on_demand_hourly_usd":3.99784,"on_demand_monthly_usd":2918.42},"eu-north-1":{"on_demand_hourly_usd":3.19013,"on_demand_monthly_usd":2328.79},"eu-south-1":{"on_demand_hourly_usd":3.53733,"on_demand_monthly_usd":2582.25},"eu-south-2":{"on_demand_hourly_usd":3.3656,"on_demand_monthly_usd":2456.89},"eu-west-1":{"on_demand_hourly_usd":3.3656,"on_demand_monthly_usd":2456.89},"eu-west-2":{"on_demand_hourly_usd":3.54013,"on_demand_monthly_usd":2584.29},"eu-west-3":{"on_demand_hourly_usd":3.542,"on_demand_monthly_usd":2585.66},"mx-central-1":{"on_demand_hourly_usd":3.1948,"on_demand_monthly_usd":2332.2},"sa-east-1":{"on_demand_hourly_usd":4.84867,"on_demand_monthly_usd":3539.53},"sa-west-1":{"on_demand_hourly_usd":3.346937,"on_demand_monthly_usd":2443.26},"us-east-1":{"on_demand_hourly_usd":3.04267,"on_demand_monthly_usd":2221.15},"us-east-2":{"on_demand_hourly_usd":3.04267,"on_demand_monthly_usd":2221.15},"us-gov-east-1":{"on_demand_hourly_usd":3.04267,"on_demand_monthly_usd":2221.15},"us-gov-west-1":{"on_demand_hourly_usd":3.04267,"on_demand_monthly_usd":2221.15},"us-west-1":{"on_demand_hourly_usd":3.3656,"on_demand_monthly_usd":2456.89},"us-west-2":{"on_demand_hourly_usd":3.04267,"on_demand_monthly_usd":2221.15}},"storage":"128TB"},
+    "ra3.4xlarge": {"vcpu":12,"memory_gib":96.0,"pricing":{"af-south-1":{"on_demand_hourly_usd":4.29,"on_demand_monthly_usd":3131.7},"ap-east-1":{"on_demand_hourly_usd":3.26,"on_demand_monthly_usd":2379.8},"ap-east-2":{"on_demand_hourly_usd":3.4524,"on_demand_monthly_usd":2520.25},"ap-northeast-1":{"on_demand_hourly_usd":3.836,"on_demand_monthly_usd":2800.28},"ap-northeast-2":{"on_demand_hourly_usd":3.836,"on_demand_monthly_usd":2800.28},"ap-northeast-3":{"on_demand_hourly_usd":3.84,"on_demand_monthly_usd":2803.2},"ap-south-1":{"on_demand_hourly_usd":3.706,"on_demand_monthly_usd":2705.38},"ap-south-2":{"on_demand_hourly_usd":3.706,"on_demand_monthly_usd":2705.38},"ap-southeast-1":{"on_demand_hourly_usd":3.909,"on_demand_monthly_usd":2853.57},"ap-southeast-2":{"on_demand_hourly_usd":3.909,"on_demand_monthly_usd":2853.57},"ap-southeast-3":{"on_demand_hourly_usd":3.909,"on_demand_monthly_usd":2853.57},"ap-southeast-4":{"on_demand_hourly_usd":3.909,"on_demand_monthly_usd":2853.57},"ap-southeast-5":{"on_demand_hourly_usd":3.5181,"on_demand_monthly_usd":2568.21},"ap-southeast-6":{"on_demand_hourly_usd":4.10445,"on_demand_monthly_usd":2996.25},"ap-southeast-7":{"on_demand_hourly_usd":3.5181,"on_demand_monthly_usd":2568.21},"ca-central-1":{"on_demand_hourly_usd":3.607,"on_demand_monthly_usd":2633.11},"ca-west-1":{"on_demand_hourly_usd":3.607,"on_demand_monthly_usd":2633.11},"eu-central-1":{"on_demand_hourly_usd":3.894,"on_demand_monthly_usd":2842.62},"eu-central-2":{"on_demand_hourly_usd":4.2834,"on_demand_monthly_usd":3126.88},"eu-north-1":{"on_demand_hourly_usd":3.418,"on_demand_monthly_usd":2495.14},"eu-south-1":{"on_demand_hourly_usd":3.79,"on_demand_monthly_usd":2766.7},"eu-south-2":{"on_demand_hourly_usd":3.606,"on_demand_monthly_usd":2632.38},"eu-west-1":{"on_demand_hourly_usd":3.606,"on_demand_monthly_usd":2632.38},"eu-west-2":{"on_demand_hourly_usd":3.793,"on_demand_monthly_usd":2768.89},"eu-west-3":{"on_demand_hourly_usd":3.795,"on_demand_monthly_usd":2770.35},"il-central-1":{"on_demand_hourly_usd":3.7863,"on_demand_monthly_usd":2764.0},"me-central-1":{"on_demand_hourly_usd":3.9666,"on_demand_monthly_usd":2895.62},"me-south-1":{"on_demand_hourly_usd":3.97,"on_demand_monthly_usd":2898.1},"mx-central-1":{"on_demand_hourly_usd":3.423,"on_demand_monthly_usd":2498.79},"sa-east-1":{"on_demand_hourly_usd":5.195,"on_demand_monthly_usd":3792.35},"us-east-1":{"on_demand_hourly_usd":3.26,"on_demand_monthly_usd":2379.8},"us-east-2":{"on_demand_hourly_usd":3.26,"on_demand_monthly_usd":2379.8},"us-gov-east-1":{"on_demand_hourly_usd":3.26,"on_demand_monthly_usd":2379.8},"us-gov-west-1":{"on_demand_hourly_usd":3.26,"on_demand_monthly_usd":2379.8},"us-west-1":{"on_demand_hourly_usd":3.606,"on_demand_monthly_usd":2632.38},"us-west-2":{"on_demand_hourly_usd":3.26,"on_demand_monthly_usd":2379.8}},"storage":"64TB RMS"},
+    "rg.xlarge": {"vcpu":4,"memory_gib":32.0,"pricing":{"af-south-1":{"on_demand_hourly_usd":1.001,"on_demand_monthly_usd":730.73},"ap-east-1":{"on_demand_hourly_usd":0.7602,"on_demand_monthly_usd":554.95},"ap-east-2":{"on_demand_hourly_usd":0.80514,"on_demand_monthly_usd":587.75},"ap-northeast-1":{"on_demand_hourly_usd":0.8946,"on_demand_monthly_usd":653.06},"ap-northeast-2":{"on_demand_hourly_usd":0.8946,"on_demand_monthly_usd":653.06},"ap-northeast-3":{"on_demand_hourly_usd":0.896,"on_demand_monthly_usd":654.08},"ap-south-1":{"on_demand_hourly_usd":0.8645,"on_demand_monthly_usd":631.09},"ap-south-2":{"on_demand_hourly_usd":0.8645,"on_demand_monthly_usd":631.09},"ap-southeast-1":{"on_demand_hourly_usd":0.9121,"on_demand_monthly_usd":665.83},"ap-southeast-2":{"on_demand_hourly_usd":0.9121,"on_demand_monthly_usd":665.83},"ap-southeast-3":{"on_demand_hourly_usd":0.9121,"on_demand_monthly_usd":665.83},"ap-southeast-4":{"on_demand_hourly_usd":0.9121,"on_demand_monthly_usd":665.83},"ap-southeast-5":{"on_demand_hourly_usd":0.82089,"on_demand_monthly_usd":599.25},"ap-southeast-7":{"on_demand_hourly_usd":0.82089,"on_demand_monthly_usd":599.25},"ca-central-1":{"on_demand_hourly_usd":0.8414,"on_demand_monthly_usd":614.22},"eu-central-1":{"on_demand_hourly_usd":0.9086,"on_demand_monthly_usd":663.28},"eu-central-2":{"on_demand_hourly_usd":0.99946,"on_demand_monthly_usd":729.61},"eu-north-1":{"on_demand_hourly_usd":0.7973,"on_demand_monthly_usd":582.03},"eu-south-1":{"on_demand_hourly_usd":0.882,"on_demand_monthly_usd":643.86},"eu-south-2":{"on_demand_hourly_usd":0.8414,"on_demand_monthly_usd":614.22},"eu-west-1":{"on_demand_hourly_usd":0.8414,"on_demand_monthly_usd":614.22},"eu-west-2":{"on_demand_hourly_usd":0.8848,"on_demand_monthly_usd":645.9},"eu-west-3":{"on_demand_hourly_usd":0.8855,"on_demand_monthly_usd":646.41},"mx-central-1":{"on_demand_hourly_usd":0.79821,"on_demand_monthly_usd":582.69},"sa-east-1":{"on_demand_hourly_usd":1.2117,"on_demand_monthly_usd":884.54},"sa-west-1":{"on_demand_hourly_usd":0.83622,"on_demand_monthly_usd":610.44},"us-east-1":{"on_demand_hourly_usd":0.7602,"on_demand_monthly_usd":554.95},"us-east-2":{"on_demand_hourly_usd":0.7602,"on_demand_monthly_usd":554.95},"us-gov-east-1":{"on_demand_hourly_usd":0.7602,"on_demand_monthly_usd":554.95},"us-gov-west-1":{"on_demand_hourly_usd":0.7602,"on_demand_monthly_usd":554.95},"us-west-1":{"on_demand_hourly_usd":0.8414,"on_demand_monthly_usd":614.22},"us-west-2":{"on_demand_hourly_usd":0.7602,"on_demand_monthly_usd":554.95}},"storage":"32TB"},
+    "dc2.large": {"vcpu":2,"memory_gib":15.0,"pricing":{"af-south-1":{"on_demand_hourly_usd":0.357,"on_demand_monthly_usd":260.61},"ap-east-1":{"on_demand_hourly_usd":0.363,"on_demand_monthly_usd":264.99},"ap-east-2":{"on_demand_hourly_usd":0.2826,"on_demand_monthly_usd":206.3},"ap-northeast-1":{"on_demand_hourly_usd":0.314,"on_demand_monthly_usd":229.22},"ap-northeast-2":{"on_demand_hourly_usd":0.3,"on_demand_monthly_usd":219.0},"ap-northeast-3":{"on_demand_hourly_usd":0.314,"on_demand_monthly_usd":229.22},"ap-south-1":{"on_demand_hourly_usd":0.315,"on_demand_monthly_usd":229.95},"ap-south-2":{"on_demand_hourly_usd":0.315,"on_demand_monthly_usd":229.95},"ap-southeast-1":{"on_demand_hourly_usd":0.33,"on_demand_monthly_usd":240.9},"ap-southeast-2":{"on_demand_hourly_usd":0.33,"on_demand_monthly_usd":240.9},"ap-southeast-3":{"on_demand_hourly_usd":0.33,"on_demand_monthly_usd":240.9},"ap-southeast-4":{"on_demand_hourly_usd":0.33,"on_demand_monthly_usd":240.9},"ca-central-1":{"on_demand_hourly_usd":0.275,"on_demand_monthly_usd":200.75},"eu-central-1":{"on_demand_hourly_usd":0.324,"on_demand_monthly_usd":236.52},"eu-central-2":{"on_demand_hourly_usd":0.324,"on_demand_monthly_usd":236.52},"eu-north-1":{"on_demand_hourly_usd":0.285,"on_demand_monthly_usd":208.05},"eu-south-1":{"on_demand_hourly_usd":0.315,"on_demand_monthly_usd":229.95},"eu-south-2":{"on_demand_hourly_usd":0.3,"on_demand_monthly_usd":219.0},"eu-west-1":{"on_demand_hourly_usd":0.3,"on_demand_monthly_usd":219.0},"eu-west-2":{"on_demand_hourly_usd":0.32,"on_demand_monthly_usd":233.6},"eu-west-3":{"on_demand_hourly_usd":0.32,"on_demand_monthly_usd":233.6},"me-central-1":{"on_demand_hourly_usd":0.33,"on_demand_monthly_usd":240.9},"me-south-1":{"on_demand_hourly_usd":0.33,"on_demand_monthly_usd":240.9},"sa-east-1":{"on_demand_hourly_usd":0.4,"on_demand_monthly_usd":292.0},"us-east-1":{"on_demand_hourly_usd":0.25,"on_demand_monthly_usd":182.5},"us-east-2":{"on_demand_hourly_usd":0.25,"on_demand_monthly_usd":182.5},"us-gov-east-1":{"on_demand_hourly_usd":0.3,"on_demand_monthly_usd":219.0},"us-gov-west-1":{"on_demand_hourly_usd":0.3,"on_demand_monthly_usd":219.0},"us-west-1":{"on_demand_hourly_usd":0.33,"on_demand_monthly_usd":240.9},"us-west-2":{"on_demand_hourly_usd":0.25,"on_demand_monthly_usd":182.5}},"storage":"0.16TB SSD"},
+    "ra3.large": {"vcpu":2,"memory_gib":16.0,"pricing":{"af-south-1":{"on_demand_hourly_usd":0.715,"on_demand_monthly_usd":521.95},"ap-east-1":{"on_demand_hourly_usd":0.543,"on_demand_monthly_usd":396.39},"ap-east-2":{"on_demand_hourly_usd":0.5751,"on_demand_monthly_usd":419.82},"ap-northeast-1":{"on_demand_hourly_usd":0.639,"on_demand_monthly_usd":466.47},"ap-northeast-2":{"on_demand_hourly_usd":0.639,"on_demand_monthly_usd":466.47},"ap-northeast-3":{"on_demand_hourly_usd":0.64,"on_demand_monthly_usd":467.2},"ap-south-1":{"on_demand_hourly_usd":0.618,"on_demand_monthly_usd":451.14},"ap-south-2":{"on_demand_hourly_usd":0.618,"on_demand_monthly_usd":451.14},"ap-southeast-1":{"on_demand_hourly_usd":0.652,"on_demand_monthly_usd":475.96},"ap-southeast-2":{"on_demand_hourly_usd":0.652,"on_demand_monthly_usd":475.96},"ap-southeast-3":{"on_demand_hourly_usd":0.652,"on_demand_monthly_usd":475.96},"ap-southeast-4":{"on_demand_hourly_usd":0.652,"on_demand_monthly_usd":475.96},"ap-southeast-5":{"on_demand_hourly_usd":0.58635,"on_demand_monthly_usd":428.04},"ap-southeast-6":{"on_demand_hourly_usd":0.6846,"on_demand_monthly_usd":499.76},"ap-southeast-7":{"on_demand_hourly_usd":0.58635,"on_demand_monthly_usd":428.04},"ca-central-1":{"on_demand_hourly_usd":0.601,"on_demand_monthly_usd":438.73},"ca-west-1":{"on_demand_hourly_usd":0.601,"on_demand_monthly_usd":438.73},"eu-central-1":{"on_demand_hourly_usd":0.649,"on_demand_monthly_usd":473.77},"eu-central-2":{"on_demand_hourly_usd":0.714,"on_demand_monthly_usd":521.22},"eu-north-1":{"on_demand_hourly_usd":0.57,"on_demand_monthly_usd":416.1},"eu-south-1":{"on_demand_hourly_usd":0.63,"on_demand_monthly_usd":459.9},"eu-south-2":{"on_demand_hourly_usd":0.601,"on_demand_monthly_usd":438.73},"eu-west-1":{"on_demand_hourly_usd":0.601,"on_demand_monthly_usd":438.73},"eu-west-2":{"on_demand_hourly_usd":0.632,"on_demand_monthly_usd":461.36},"eu-west-3":{"on_demand_hourly_usd":0.633,"on_demand_monthly_usd":462.09},"il-central-1":{"on_demand_hourly_usd":0.631,"on_demand_monthly_usd":460.63},"me-central-1":{"on_demand_hourly_usd":0.661,"on_demand_monthly_usd":482.53},"me-south-1":{"on_demand_hourly_usd":0.66,"on_demand_monthly_usd":481.8},"mx-central-1":{"on_demand_hourly_usd":0.57015,"on_demand_monthly_usd":416.21},"sa-east-1":{"on_demand_hourly_usd":0.866,"on_demand_monthly_usd":632.18},"us-east-1":{"on_demand_hourly_usd":0.543,"on_demand_monthly_usd":396.39},"us-east-2":{"on_demand_hourly_usd":0.543,"on_demand_monthly_usd":396.39},"us-gov-east-1":{"on_demand_hourly_usd":0.543,"on_demand_monthly_usd":396.39},"us-gov-west-1":{"on_demand_hourly_usd":0.543,"on_demand_monthly_usd":396.39},"us-west-1":{"on_demand_hourly_usd":0.601,"on_demand_monthly_usd":438.73},"us-west-2":{"on_demand_hourly_usd":0.543,"on_demand_monthly_usd":396.39}},"storage":"8TB RMS"},
+    "ra3.xlplus": {"vcpu":4,"memory_gib":32.0,"pricing":{"af-south-1":{"on_demand_hourly_usd":1.43,"on_demand_monthly_usd":1043.9},"ap-east-1":{"on_demand_hourly_usd":1.086,"on_demand_monthly_usd":792.78},"ap-east-2":{"on_demand_hourly_usd":1.1502,"on_demand_monthly_usd":839.65},"ap-northeast-1":{"on_demand_hourly_usd":1.278,"on_demand_monthly_usd":932.94},"ap-northeast-2":{"on_demand_hourly_usd":1.278,"on_demand_monthly_usd":932.94},"ap-northeast-3":{"on_demand_hourly_usd":1.28,"on_demand_monthly_usd":934.4},"ap-south-1":{"on_demand_hourly_usd":1.235,"on_demand_monthly_usd":901.55},"ap-south-2":{"on_demand_hourly_usd":1.235,"on_demand_monthly_usd":901.55},"ap-southeast-1":{"on_demand_hourly_usd":1.303,"on_demand_monthly_usd":951.19},"ap-southeast-2":{"on_demand_hourly_usd":1.303,"on_demand_monthly_usd":951.19},"ap-southeast-3":{"on_demand_hourly_usd":1.303,"on_demand_monthly_usd":951.19},"ap-southeast-4":{"on_demand_hourly_usd":1.303,"on_demand_monthly_usd":951.19},"ap-southeast-5":{"on_demand_hourly_usd":1.1727,"on_demand_monthly_usd":856.07},"ap-southeast-6":{"on_demand_hourly_usd":1.36815,"on_demand_monthly_usd":998.75},"ap-southeast-7":{"on_demand_hourly_usd":1.1727,"on_demand_monthly_usd":856.07},"ca-central-1":{"on_demand_hourly_usd":1.202,"on_demand_monthly_usd":877.46},"ca-west-1":{"on_demand_hourly_usd":1.202,"on_demand_monthly_usd":877.46},"eu-central-1":{"on_demand_hourly_usd":1.298,"on_demand_monthly_usd":947.54},"eu-central-2":{"on_demand_hourly_usd":1.4278,"on_demand_monthly_usd":1042.29},"eu-north-1":{"on_demand_hourly_usd":1.139,"on_demand_monthly_usd":831.47},"eu-south-1":{"on_demand_hourly_usd":1.26,"on_demand_monthly_usd":919.8},"eu-south-2":{"on_demand_hourly_usd":1.202,"on_demand_monthly_usd":877.46},"eu-west-1":{"on_demand_hourly_usd":1.202,"on_demand_monthly_usd":877.46},"eu-west-2":{"on_demand_hourly_usd":1.264,"on_demand_monthly_usd":922.72},"eu-west-3":{"on_demand_hourly_usd":1.265,"on_demand_monthly_usd":923.45},"il-central-1":{"on_demand_hourly_usd":1.2621,"on_demand_monthly_usd":921.33},"me-central-1":{"on_demand_hourly_usd":1.3222,"on_demand_monthly_usd":965.21},"me-south-1":{"on_demand_hourly_usd":1.32,"on_demand_monthly_usd":963.6},"mx-central-1":{"on_demand_hourly_usd":1.1403,"on_demand_monthly_usd":832.42},"sa-east-1":{"on_demand_hourly_usd":1.731,"on_demand_monthly_usd":1263.63},"us-east-1":{"on_demand_hourly_usd":1.086,"on_demand_monthly_usd":792.78},"us-east-2":{"on_demand_hourly_usd":1.086,"on_demand_monthly_usd":792.78},"us-gov-east-1":{"on_demand_hourly_usd":1.086,"on_demand_monthly_usd":792.78},"us-gov-west-1":{"on_demand_hourly_usd":1.086,"on_demand_monthly_usd":792.78},"us-west-1":{"on_demand_hourly_usd":1.202,"on_demand_monthly_usd":877.46},"us-west-2":{"on_demand_hourly_usd":1.086,"on_demand_monthly_usd":792.78}},"storage":"32TB RMS"},
+    "ra3.16xlarge": {"vcpu":48,"memory_gib":384.0,"pricing":{"af-south-1":{"on_demand_hourly_usd":17.16,"on_demand_monthly_usd":12526.8},"ap-east-1":{"on_demand_hourly_usd":13.04,"on_demand_monthly_usd":9519.2},"ap-east-2":{"on_demand_hourly_usd":13.8123,"on_demand_monthly_usd":10082.98},"ap-northeast-1":{"on_demand_hourly_usd":15.347,"on_demand_monthly_usd":11203.31},"ap-northeast-2":{"on_demand_hourly_usd":15.347,"on_demand_monthly_usd":11203.31},"ap-northeast-3":{"on_demand_hourly_usd":15.35,"on_demand_monthly_usd":11205.5},"ap-south-1":{"on_demand_hourly_usd":14.827,"on_demand_monthly_usd":10823.71},"ap-south-2":{"on_demand_hourly_usd":14.827,"on_demand_monthly_usd":10823.71},"ap-southeast-1":{"on_demand_hourly_usd":15.636,"on_demand_monthly_usd":11414.28},"ap-southeast-2":{"on_demand_hourly_usd":15.636,"on_demand_monthly_usd":11414.28},"ap-southeast-3":{"on_demand_hourly_usd":15.363,"on_demand_monthly_usd":11214.99},"ap-southeast-4":{"on_demand_hourly_usd":15.636,"on_demand_monthly_usd":11414.28},"ap-southeast-5":{"on_demand_hourly_usd":14.0724,"on_demand_monthly_usd":10272.85},"ap-southeast-6":{"on_demand_hourly_usd":16.4178,"on_demand_monthly_usd":11984.99},"ap-southeast-7":{"on_demand_hourly_usd":14.0724,"on_demand_monthly_usd":10272.85},"ca-central-1":{"on_demand_hourly_usd":14.43,"on_demand_monthly_usd":10533.9},"ca-west-1":{"on_demand_hourly_usd":14.43,"on_demand_monthly_usd":10533.9},"eu-central-1":{"on_demand_hourly_usd":15.578,"on_demand_monthly_usd":11371.94},"eu-central-2":{"on_demand_hourly_usd":17.1358,"on_demand_monthly_usd":12509.13},"eu-north-1":{"on_demand_hourly_usd":13.675,"on_demand_monthly_usd":9982.75},"eu-south-1":{"on_demand_hourly_usd":15.15,"on_demand_monthly_usd":11059.5},"eu-south-2":{"on_demand_hourly_usd":14.424,"on_demand_monthly_usd":10529.52},"eu-west-1":{"on_demand_hourly_usd":14.424,"on_demand_monthly_usd":10529.52},"eu-west-2":{"on_demand_hourly_usd":15.174,"on_demand_monthly_usd":11077.02},"eu-west-3":{"on_demand_hourly_usd":15.18,"on_demand_monthly_usd":11081.4},"il-central-1":{"on_demand_hourly_usd":15.1452,"on_demand_monthly_usd":11056.0},"me-central-1":{"on_demand_hourly_usd":15.8664,"on_demand_monthly_usd":11582.47},"me-south-1":{"on_demand_hourly_usd":15.87,"on_demand_monthly_usd":11585.1},"mx-central-1":{"on_demand_hourly_usd":13.692,"on_demand_monthly_usd":9995.16},"sa-east-1":{"on_demand_hourly_usd":20.78,"on_demand_monthly_usd":15169.4},"us-east-1":{"on_demand_hourly_usd":13.04,"on_demand_monthly_usd":9519.2},"us-east-2":{"on_demand_hourly_usd":13.04,"on_demand_monthly_usd":9519.2},"us-gov-east-1":{"on_demand_hourly_usd":13.04,"on_demand_monthly_usd":9519.2},"us-gov-west-1":{"on_demand_hourly_usd":13.04,"on_demand_monthly_usd":9519.2},"us-west-1":{"on_demand_hourly_usd":14.424,"on_demand_monthly_usd":10529.52},"us-west-2":{"on_demand_hourly_usd":13.04,"on_demand_monthly_usd":9519.2}},"storage":"64TB RMS"},
+    "dc2.8xlarge": {"vcpu":32,"memory_gib":244.0,"pricing":{"af-south-1":{"on_demand_hourly_usd":6.664,"on_demand_monthly_usd":4864.72},"ap-east-1":{"on_demand_hourly_usd":7.04,"on_demand_monthly_usd":5139.2},"ap-east-2":{"on_demand_hourly_usd":5.4855,"on_demand_monthly_usd":4004.41},"ap-northeast-1":{"on_demand_hourly_usd":6.095,"on_demand_monthly_usd":4449.35},"ap-northeast-2":{"on_demand_hourly_usd":5.8,"on_demand_monthly_usd":4234.0},"ap-northeast-3":{"on_demand_hourly_usd":6.095,"on_demand_monthly_usd":4449.35},"ap-south-1":{"on_demand_hourly_usd":6.1,"on_demand_monthly_usd":4453.0},"ap-south-2":{"on_demand_hourly_usd":6.1,"on_demand_monthly_usd":4453.0},"ap-southeast-1":{"on_demand_hourly_usd":6.4,"on_demand_monthly_usd":4672.0},"ap-southeast-2":{"on_demand_hourly_usd":6.4,"on_demand_monthly_usd":4672.0},"ap-southeast-3":{"on_demand_hourly_usd":6.4,"on_demand_monthly_usd":4672.0},"ap-southeast-4":{"on_demand_hourly_usd":6.4,"on_demand_monthly_usd":4672.0},"ca-central-1":{"on_demand_hourly_usd":5.28,"on_demand_monthly_usd":3854.4},"eu-central-1":{"on_demand_hourly_usd":6.048,"on_demand_monthly_usd":4415.04},"eu-central-2":{"on_demand_hourly_usd":6.048,"on_demand_monthly_usd":4415.04},"eu-north-1":{"on_demand_hourly_usd":5.32,"on_demand_monthly_usd":3883.6},"eu-south-1":{"on_demand_hourly_usd":5.88,"on_demand_monthly_usd":4292.4},"eu-south-2":{"on_demand_hourly_usd":5.6,"on_demand_monthly_usd":4088.0},"eu-west-1":{"on_demand_hourly_usd":5.6,"on_demand_monthly_usd":4088.0},"eu-west-2":{"on_demand_hourly_usd":5.88,"on_demand_monthly_usd":4292.4},"eu-west-3":{"on_demand_hourly_usd":5.88,"on_demand_monthly_usd":4292.4},"me-central-1":{"on_demand_hourly_usd":6.16,"on_demand_monthly_usd":4496.8},"me-south-1":{"on_demand_hourly_usd":6.16,"on_demand_monthly_usd":4496.8},"sa-east-1":{"on_demand_hourly_usd":7.68,"on_demand_monthly_usd":5606.4},"us-east-1":{"on_demand_hourly_usd":4.8,"on_demand_monthly_usd":3504.0},"us-east-2":{"on_demand_hourly_usd":4.8,"on_demand_monthly_usd":3504.0},"us-gov-east-1":{"on_demand_hourly_usd":5.76,"on_demand_monthly_usd":4204.8},"us-gov-west-1":{"on_demand_hourly_usd":5.76,"on_demand_monthly_usd":4204.8},"us-west-1":{"on_demand_hourly_usd":6.4,"on_demand_monthly_usd":4672.0},"us-west-2":{"on_demand_hourly_usd":4.8,"on_demand_monthly_usd":3504.0}},"storage":"2.56TB SSD"}
   }
 }

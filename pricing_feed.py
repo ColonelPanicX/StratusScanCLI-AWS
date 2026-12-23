@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """
 Title: StratusScan AWS Price List Bulk Feed Client
-Version: v0.1.0
-Date: SEP-17-2026
+Version: v0.2.0
+Date: DEC-22-2026
 
 Description:
 Single source of pricing rates for StratusScan. Every rate served by this
@@ -50,11 +50,13 @@ import io
 import json
 import logging
 import os
+import re
 import threading
 import time
 import urllib.error
 import urllib.request
 from collections.abc import Callable, Iterator
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -336,7 +338,16 @@ _EC2_OPERATING_SYSTEMS = ("Linux", "Windows")
 
 
 def _matches(row: dict[str, str], filters: dict[str, str]) -> bool:
-    return all(row.get(key) == value for key, value in filters.items())
+    """
+    True when every filter column equals its wanted value.
+
+    An absent column reads as ``""``. The feed's column set differs per Region
+    file -- ``AmazonRDS`` ap-east-2 has no ``Deployment Model`` column at all
+    because it has no RDS Custom -- and reading the absent column as ``None``
+    made the ``"Deployment Model": ""`` filter reject every row, so 8 Regions
+    produced zero RDS records.
+    """
+    return all((row.get(key) or "") == value for key, value in filters.items())
 
 
 def _parse_price(raw: str | None) -> float | None:
@@ -634,73 +645,1019 @@ def extract_rds_records(
     return records
 
 
-#: Offer code -> (reference filename, extractor). Only offers listed here can
-#: be fetched live. The other reference files still carry hand-entered data and
-#: are regenerated under their own issues (see audit sections 3.1-3.3); serving
-#: them from this module would imply a provenance they do not have.
-EXTRACTORS: dict[str, tuple[str, Callable[..., dict[str, Any]]]] = {
-    "AmazonEC2": ("ec2-pricing.json", extract_ec2_records),
-    "AmazonRDS": ("rds-pricing.json", extract_rds_records),
+# =============================================================================
+# SHARED HELPERS FOR THE FLAT / PER-SERVICE EXTRACTORS (Issue #323)
+# =============================================================================
+
+#: Usage types carry a Region prefix such as ``USE1-``, ``UGW1-`` or ``EU-``
+#: except in a few us-east-1 rows. It is stripped before a usage type is used as
+#: part of a key, so a key never names a Region -- the Region is its own level.
+_USAGE_PREFIX_RE = re.compile(r"^[A-Z0-9]+-")
+_P = r"(?:[A-Z0-9]+-)?"  # optional Region prefix inside a usage-type pattern
+
+#: Row classes that are a published price, not a placeholder.
+_STORAGE_UNITS = ("GB-Mo", "GB-month", "GB-Month")
+
+
+def _strip_region_prefix(usage_type: str) -> str:
+    return _USAGE_PREFIX_RE.sub("", usage_type or "", count=1)
+
+
+def _first(row: dict[str, str], *names: str) -> str:
+    """
+    Return the first non-empty value among ``names``.
+
+    Column names are not stable across feeds: ``AmazonSageMaker`` us-east-1
+    carries ``Memory(GB)`` and ``us-gov-west-1`` does not, and the vCPU column
+    is ``V CPU`` in one offer and ``vCPU`` in another. Reading by a guessed
+    header raised ``KeyError`` on a real file, so every optional column goes
+    through here.
+    """
+    for name in names:
+        value = row.get(name)
+        if value:
+            return value
+    return ""
+
+
+def _is_region_row(row: dict[str, str]) -> bool:
+    """True for ordinary in-Region rows; False for Outposts / Local Zone / Wavelength."""
+    return (row.get("Location Type") or "AWS Region") == "AWS Region"
+
+
+def _on_demand_price(row: dict[str, str]) -> float | None:
+    """The row's price when it is an on-demand row with a positive price, else None."""
+    if row.get("TermType") != "OnDemand":
+        return None
+    price = _parse_price(row.get("PricePerUnit"))
+    if price is None or price <= 0:
+        # A zero is a free-tier or placeholder row. Writing it would report a
+        # billed resource as costing nothing.
+        return None
+    return price
+
+
+def _put_rate(
+    target: dict[str, Any], key: str, value: Any, label: str, region_key: str, row: dict[str, str]
+) -> None:
+    """
+    Store ``value`` under ``key``; if two rows disagree the key becomes ``None``.
+
+    Two rows that pass the same filters with different prices mean the filters
+    do not pin a single SKU. Keeping either one is a guess, so the rate is
+    withheld (``None``, which consumers treat as "no feed row") and the conflict
+    is logged for the refresh reviewer. A key already ``None`` stays ``None``.
+    """
+    if key not in target:
+        target[key] = value
+    elif target[key] is not None and target[key] != value:
+        _LOG.warning(
+            "Ambiguous %s rate %r in %s: %s vs %s (usageType=%s) -- withheld as null",
+            label,
+            key,
+            region_key,
+            target[key],
+            value,
+            row.get("usageType"),
+        )
+        target[key] = None
+
+
+def _monthly(hourly: float) -> float:
+    return round(hourly * HOURS_PER_MONTH, 2)
+
+
+# =============================================================================
+# EC2 OFFER: EBS, NAT GATEWAY, DEDICATED HOSTS
+# =============================================================================
+
+#: Provisioned-storage rows only. ``EBS:VolumeUsage`` (Magnetic), ``.gp2``,
+#: ``.gp3``, ``.piops`` (io1), ``.io2``, ``.st1``, ``.sc1``. Excluded on
+#: purpose: ``MULTI_AZ_1`` configurations (a different product at a different
+#: rate), ``VolumeConsumedUsage`` (adaptive volumes billed on consumption) and
+#: the ``.tier2`` rows.
+_EBS_USAGE_RE = re.compile(rf"^{_P}EBS:VolumeUsage(?:\.(?:gp2|gp3|piops|io2|st1|sc1))?$")
+
+
+def extract_ebs_rates(
+    rows: Iterator[dict[str, str]], region_key: str, rates_by_region: dict[str, dict[str, Any]]
+) -> dict[str, dict[str, Any]]:
+    """
+    Fold one Region's EBS provisioned-storage rows into ``{volume_type: USD/GB-month}``.
+
+    Keyed by the feed's own ``Volume API Name`` (``gp2``, ``gp3``, ``io1``,
+    ``io2``, ``st1``, ``sc1``, ``standard``), which is also the API's
+    ``VolumeType`` string, so an exporter looks a volume up directly.
+    Provisioned IOPS, throughput and snapshot charges are separate feed rows and
+    are not in this table.
+
+    Written to ``reference/ebs-pricing.json`` (``AmazonEC2`` offer).
+    """
+    block = rates_by_region.setdefault(region_key, {})
+    for row in rows:
+        if row.get("Product Family") != "Storage" or not _is_region_row(row):
+            continue
+        if row.get("Unit") not in _STORAGE_UNITS or not _EBS_USAGE_RE.match(row.get("usageType") or ""):
+            continue
+        price = _on_demand_price(row)
+        volume_type = row.get("Volume API Name") or ""
+        if price is None or not volume_type:
+            continue
+        _put_rate(block, volume_type, price, "EBS", region_key, row)
+    return rates_by_region
+
+
+_NATGW_HOURLY_RE = re.compile(rf"^{_P}NatGateway-Hours$")
+_NATGW_BYTES_RE = re.compile(rf"^{_P}NatGateway-Bytes$")
+
+
+def extract_natgw_rates(
+    rows: Iterator[dict[str, str]], region_key: str, rates_by_region: dict[str, dict[str, Any]]
+) -> dict[str, dict[str, Any]]:
+    """
+    Fold one Region's standard NAT Gateway rows into ``hourly`` and ``data_processing_per_gb`` (USD).
+
+    Regional NAT Gateways (``RegionalNatGateway-*``), provisioned-bandwidth
+    gateways (``NatGateway-Prvd-*``) and the Transit Gateway / Cloud WAN
+    variants are different products and are left out by the usage-type match.
+
+    Written to ``reference/natgw-pricing.json`` (``AmazonEC2`` offer).
+    """
+    block = rates_by_region.setdefault(region_key, {})
+    for row in rows:
+        if row.get("Product Family") != "NAT Gateway" or not _is_region_row(row):
+            continue
+        usage = row.get("usageType") or ""
+        price = _on_demand_price(row)
+        if price is None:
+            continue
+        if _NATGW_HOURLY_RE.match(usage) and row.get("Unit") == "Hrs":
+            _put_rate(block, "hourly", price, "NAT gateway", region_key, row)
+        elif _NATGW_BYTES_RE.match(usage) and row.get("Unit") == "GB":
+            _put_rate(block, "data_processing_per_gb", price, "NAT gateway", region_key, row)
+    return rates_by_region
+
+
+_HOST_USAGE_RE = re.compile(rf"^{_P}HostUsage:(.+)$")
+
+
+def extract_dedicated_host_rates(
+    rows: Iterator[dict[str, str]], region_key: str, rates_by_region: dict[str, dict[str, Any]]
+) -> dict[str, dict[str, Any]]:
+    """
+    Fold one Region's on-demand Dedicated Host rows into ``{instance_family: {hourly, monthly}}``.
+
+    The key is the family named in ``HostUsage:<family>`` (``m5``, ``c5n``,
+    ``u-18tb1``), which is what ``describe_hosts`` reports as ``InstanceFamily``.
+    Reserved Dedicated Host rows are a different term and are excluded.
+
+    Written to ``reference/dedicated-host-pricing.json`` (``AmazonEC2`` offer).
+    """
+    block = rates_by_region.setdefault(region_key, {})
+    for row in rows:
+        if row.get("Product Family") != "Dedicated Host" or not _is_region_row(row):
+            continue
+        if row.get("Unit") != "Hrs":
+            continue
+        match = _HOST_USAGE_RE.match(row.get("usageType") or "")
+        price = _on_demand_price(row)
+        if not match or price is None:
+            continue
+        entry = {"on_demand_hourly_usd": price, "on_demand_monthly_usd": _monthly(price)}
+        _put_rate(block, match.group(1), entry, "dedicated host", region_key, row)
+    return rates_by_region
+
+
+# =============================================================================
+# S3, EFS, FSX
+# =============================================================================
+
+#: usageType (Region prefix removed) -> rate key. The first three keys are the
+#: ones ``s3_export.py`` and ``utils.estimate_s3_monthly_cost`` already use, so
+#: the compatibility view below can be a straight copy. Every key is one
+#: published row; nothing is computed.
+#: Each usage type is paired with the ``Volume Type`` it must carry: in
+#: ap-southeast-6 two Intelligent-Tiering ``...ObjectOverhead`` rows reuse the
+#: Standard usage type at a different price, and only the Volume Type tells
+#: them apart.
+_S3_STORAGE_KEYS: dict[str, tuple[str, str]] = {
+    "TimedStorage-ByteHrs": ("STANDARD", "Standard"),
+    "TimedStorage-INT-FA-ByteHrs": ("INTELLIGENT_TIERING", "Intelligent-Tiering Frequent Access"),
+    "TimedStorage-SIA-ByteHrs": ("STANDARD_IA", "Standard - Infrequent Access"),
+    "TimedStorage-ZIA-ByteHrs": ("ONEZONE_IA", "One Zone - Infrequent Access"),
+    "TimedStorage-GlacierByteHrs": ("GLACIER", "Amazon Glacier"),
+    "TimedStorage-GIR-ByteHrs": ("GLACIER_IR", "Glacier Instant Retrieval"),
+    # No ``TimedStorage-GDA-ByteHrs`` row exists in the AmazonS3 offer (checked
+    # against feed 20261214230727: only ``TimedStorage-GDA-Staging``, a
+    # different charge). DEEP_ARCHIVE is therefore absent -- never the staging
+    # rate, and never the Intelligent-Tiering Deep Archive Access rate that the
+    # hand-built file stored under this name.
+    "TimedStorage-INT-IA-ByteHrs": (
+        "INTELLIGENT_TIERING_INFREQUENT_ACCESS", "Intelligent-Tiering Infrequent Access"
+    ),
+    "TimedStorage-INT-AIA-ByteHrs": (
+        "INTELLIGENT_TIERING_ARCHIVE_INSTANT_ACCESS", "Intelligent-Tiering Archive Instant Access"
+    ),
+    "TimedStorage-INT-AA-ByteHrs": (
+        "INTELLIGENT_TIERING_ARCHIVE_ACCESS", "IntelligentTieringArchiveAccess"
+    ),
+    "TimedStorage-INT-DAA-ByteHrs": (
+        "INTELLIGENT_TIERING_DEEP_ARCHIVE_ACCESS", "IntelligentTieringDeepArchiveAccess"
+    ),
+    "TimedStorage-RRS-ByteHrs": ("REDUCED_REDUNDANCY", "Reduced Redundancy"),
+    "TimedStorage-XZ-ByteHrs": ("EXPRESS_ONEZONE", "Express One Zone"),
 }
 
-#: Regions pulled for each offer: commercial and GovCloud, each from its own
-#: feed. GovCloud is never computed from commercial -- per the #296 audit the
-#: GovCloud block is the accurate half of the current file precisely because
-#: whoever built it pulled it separately.
-FEED_REGIONS = ("us-east-1", "us-gov-west-1")
+
+def extract_s3_rates(
+    rows: Iterator[dict[str, str]], region_key: str, rates_by_region: dict[str, dict[str, Any]]
+) -> dict[str, dict[str, Any]]:
+    """
+    Fold one Region's S3 storage rows into ``{storage_class: USD/GB-month}``.
+
+    S3 storage is tiered (the first 50 TB, the next 450 TB, over 500 TB). The
+    stored rate is the first tier (``StartingRange`` 0), which is what the
+    estimate has always meant; higher tiers are separate rows and are not
+    stored, so a bucket over 50 TB is slightly over-estimated rather than
+    averaged. Selection is by usage type, not by the ``Volume Type`` label --
+    ``Volume Type`` "Glacier Deep Archive" also labels the *staging* row.
+
+    Written to ``reference/s3-pricing.json`` (``AmazonS3`` offer).
+    """
+    block = rates_by_region.setdefault(region_key, {})
+    for row in rows:
+        if row.get("Product Family") != "Storage" or not _is_region_row(row):
+            continue
+        if row.get("Unit") not in _STORAGE_UNITS or (row.get("StartingRange") or "0") != "0":
+            continue
+        # ``Files-TimedStorage`` and ``Tables-``/``Vectors-`` rows carry another
+        # prefix after the Region and do not match.
+        usage = _strip_region_prefix(row.get("usageType") or "")
+        mapped = _S3_STORAGE_KEYS.get(usage)
+        price = _on_demand_price(row)
+        if mapped is None or price is None or (row.get("Volume Type") or "") != mapped[1]:
+            continue
+        _put_rate(block, mapped[0], price, "S3", region_key, row)
+    return rates_by_region
 
 
-def _sku_filter_provenance(offer_code: str) -> dict[str, Any]:
-    """The SKU filters an offer's extractor applies, recorded in the snapshot."""
-    if offer_code == "AmazonRDS":
-        return {
-            "on_demand": dict(RDS_ONDEMAND_FILTERS),
-            "excluded_usage_types": ["UnusedBox", "IOOptimized"],
-            "rate_key": "Database Engine|Database Edition|License Model|Deployment Option",
-        }
+_EFS_STORAGE_KEYS: dict[str, str] = {
+    "TimedStorage-ByteHrs": "regional_standard_per_gb_month",
+    "IATimedStorage-ByteHrs": "regional_ia_per_gb_month",
+    "TimedStorage-Z-ByteHrs": "one_zone_standard_per_gb_month",
+    "IATimedStorage-Z-ByteHrs": "one_zone_ia_per_gb_month",
+    "ArchiveTimedStorage-ByteHrs": "regional_archive_per_gb_month",
+}
+_EFS_THROUGHPUT_USAGE = "ProvisionedTP-MiBpsHrs"
+
+
+def extract_efs_rates(
+    rows: Iterator[dict[str, str]], region_key: str, rates_by_region: dict[str, dict[str, Any]]
+) -> dict[str, dict[str, Any]]:
+    """
+    Fold one Region's EFS rows into storage rates (USD/GB-month) and provisioned throughput.
+
+    Keys beginning ``regional_`` / ``one_zone_`` are the names ``efs_export.py``
+    already reads. ``provisioned_throughput_per_mibps_month`` is the published
+    Provisioned Throughput row. Elastic Throughput read/write and IA access
+    charges are per-GB transfer rows and are not stored.
+
+    Written to ``reference/efs-pricing.json`` (``AmazonEFS`` offer).
+    """
+    block = rates_by_region.setdefault(region_key, {})
+    for row in rows:
+        family = row.get("Product Family")
+        if family not in ("Storage", "Provisioned Throughput") or not _is_region_row(row):
+            continue
+        usage = _strip_region_prefix(row.get("usageType") or "")
+        price = _on_demand_price(row)
+        if price is None:
+            continue
+        if family == "Storage" and row.get("Unit") in _STORAGE_UNITS and usage in _EFS_STORAGE_KEYS:
+            _put_rate(block, _EFS_STORAGE_KEYS[usage], price, "EFS", region_key, row)
+        elif family == "Provisioned Throughput" and usage == _EFS_THROUGHPUT_USAGE:
+            _put_rate(block, "provisioned_throughput_per_mibps_month", price, "EFS", region_key, row)
+    return rates_by_region
+
+
+def fsx_rate_key(file_system_type: str, deployment: str, storage_type: str, storage_tier: str, usage: str) -> str:
+    """
+    Build the FSx rate key from the feed's own dimensions.
+
+    ``file_system_type``, ``deployment``, ``storage_type`` and ``storage_tier``
+    are the feed's ``File system type``, ``Deployment option``, ``Storage type``
+    and ``Storage tier`` columns; ``usage`` is the usage type with its Region
+    prefix removed (``Storage.MultiAZ:SSD``). The usage type is part of the key
+    because FSx for Lustre persistent SSD is published once per throughput tier
+    (``Storage.SSD.50`` ... ``Storage.SSD.1000``) with the same four dimensions.
+    """
+    return RDS_KEY_SEP.join((file_system_type, deployment, storage_type, storage_tier, usage))
+
+
+def extract_fsx_rates(
+    rows: Iterator[dict[str, str]], region_key: str, rates_by_region: dict[str, dict[str, Any]]
+) -> dict[str, dict[str, Any]]:
+    """
+    Fold one Region's FSx storage and backup rows into ``{rate_key: USD/GB-month}``.
+
+    Every combination of file-system type, deployment option, storage type and
+    tier is its own key (:func:`fsx_rate_key`); Multi-AZ is the published
+    Multi-AZ row, never a multiple of Single-AZ. Throughput, IOPS and request
+    charges are other Product Families and are not stored. FSx File Cache rows
+    have no file-system type and are skipped.
+
+    Written to ``reference/fsx-pricing.json`` (``AmazonFSx`` offer).
+    """
+    block = rates_by_region.setdefault(region_key, {})
+    for row in rows:
+        if row.get("Product Family") != "Storage" or not _is_region_row(row):
+            continue
+        if row.get("Unit") not in _STORAGE_UNITS:
+            continue
+        fs_type = _first(row, "File system type")
+        price = _on_demand_price(row)
+        if not fs_type or price is None:
+            continue
+        key = fsx_rate_key(
+            fs_type,
+            _first(row, "Deployment option"),
+            _first(row, "Storage type"),
+            _first(row, "Storage tier"),
+            _strip_region_prefix(row.get("usageType") or ""),
+        )
+        _put_rate(block, key, price, "FSx", region_key, row)
+    return rates_by_region
+
+
+#: Compatibility view for ``fsx_export.py``, which still looks up
+#: ``{FileSystemType}_{StorageType}``. Each legacy key is pointed at ONE published
+#: row -- the Single-AZ base deployment, which is what the hand-built file held.
+#: That is a mapping, not a derivation, but it is the very ambiguity phase 2
+#: removes (a Multi-AZ file system is priced at the Single-AZ row today, exactly
+#: as before). Legacy keys with no Single-AZ row (Lustre HDD, ONTAP HDD,
+#: OpenZFS HDD) are omitted and export as N/A rather than as a neighbour's rate.
+_FSX_LEGACY_KEYS: dict[str, str] = {
+    "WINDOWS_SSD": fsx_rate_key("Windows", "Single-AZ", "SSD", "N/A", "Storage"),
+    "WINDOWS_HDD": fsx_rate_key("Windows", "Single-AZ", "HDD", "N/A", "Storage:HDD"),
+    "LUSTRE_SSD": fsx_rate_key("Lustre", "Single-AZ", "SSD", "N/A", "Storage"),
+    "ONTAP_SSD": fsx_rate_key("ONTAP", "Single-AZ_2N", "SSD", "N/A", "Storage.SAZ_2N:SSD"),
+    "OPENZFS_SSD": fsx_rate_key("OpenZFS", "Single-AZ", "SSD", "N/A", "Storage.SAZ:SSD"),
+}
+
+
+def _fsx_legacy_view(region_rates: dict[str, Any]) -> dict[str, Any]:
     return {
-        "on_demand": dict(EC2_ONDEMAND_FILTERS),
-        "reserved_1yr": dict(EC2_RESERVED_FILTERS),
-        "operating_systems": list(_EC2_OPERATING_SYSTEMS),
+        legacy: region_rates[key]
+        for legacy, key in _FSX_LEGACY_KEYS.items()
+        if region_rates.get(key) is not None
     }
 
 
-def build_snapshot(
+# =============================================================================
+# INSTANCE-HOUR OFFERS: ELASTICACHE, OPENSEARCH, REDSHIFT, NEPTUNE, DOCUMENTDB, SAGEMAKER
+# =============================================================================
+
+
+def _record_for(records: dict[str, dict[str, Any]], name: str, **specs: Any) -> dict[str, Any]:
+    """Get or create ``records[name]``; spec fields already set are left alone."""
+    record = records.setdefault(name, {"vcpu": None, "memory_gib": None, "pricing": {}})
+    for spec_name, value in specs.items():
+        if record.get(spec_name) is None:
+            record[spec_name] = value
+    return record
+
+
+def _hour_pair(prefix: str, hourly: float) -> dict[str, float]:
+    return {f"{prefix}on_demand_hourly_usd": hourly, f"{prefix}on_demand_monthly_usd": _monthly(hourly)}
+
+
+def _fold_pair(
+    block: dict[str, Any], pair: dict[str, float], label: str, region_key: str, row: dict[str, str]
+) -> None:
+    for key, value in pair.items():
+        _put_rate(block, key, value, label, region_key, row)
+
+
+_ELASTICACHE_USAGE_RE = re.compile(rf"^{_P}NodeUsage:(cache\..+)$")
+_ELASTICACHE_ENGINES = {"Memcached": "memcached", "Redis": "redis", "Valkey": "valkey"}
+
+
+def extract_elasticache_records(
+    rows: Iterator[dict[str, str]], region_key: str, records: dict[str, dict[str, Any]]
+) -> dict[str, dict[str, Any]]:
+    """
+    Fold one Region's ElastiCache node rows into ``records[node_type]['pricing'][region]``.
+
+    Fields per engine: ``{memcached|redis|valkey}_on_demand_{hourly,monthly}_usd``.
+    Only plain ``NodeUsage:`` rows are taken. ``ExtendedSupport*`` (billed on
+    top of the node) and ``SyncDurability`` (a different configuration) usage
+    types do not match and are never folded in under the plain key. A size with
+    no row for an engine has no field for it -- no scaling from a neighbour.
+
+    Written to ``reference/elasticache-pricing.json`` (``AmazonElastiCache`` offer).
+    """
+    for row in rows:
+        if row.get("Product Family") != "Cache Instance" or not _is_region_row(row):
+            continue
+        if row.get("Unit") != "Hrs":
+            continue
+        match = _ELASTICACHE_USAGE_RE.match(row.get("usageType") or "")
+        engine = _ELASTICACHE_ENGINES.get(row.get("Cache Engine") or "")
+        price = _on_demand_price(row)
+        if not match or not engine or price is None:
+            continue
+        node_type = match.group(1)
+        record = _record_for(
+            records,
+            node_type,
+            vcpu=_parse_vcpu(row.get("vCPU")),
+            memory_gib=_parse_memory_gib(row.get("Memory")),
+            family=(row.get("Instance Family") or None),
+        )
+        block = record["pricing"].setdefault(region_key, {})
+        _fold_pair(block, _hour_pair(f"{engine}_", price), "ElastiCache", region_key, row)
+    return records
+
+
+_OPENSEARCH_USAGE_RE = re.compile(rf"^{_P}ESInstance:(.+)$")
+
+
+def extract_opensearch_records(
+    rows: Iterator[dict[str, str]], region_key: str, records: dict[str, dict[str, Any]]
+) -> dict[str, dict[str, Any]]:
+    """
+    Fold one Region's OpenSearch Service instance rows into ``records[<type>.search]``.
+
+    Keyed by the feed's ``Instance Type`` (``m7i.2xlarge.search``), which is the
+    API's ``InstanceType``. ``EnhancedOSExtendedSupport`` rows (extra charge on
+    end-of-life versions) are excluded by the usage-type match.
+
+    Written to ``reference/opensearch-pricing.json`` (``AmazonES`` offer).
+    """
+    for row in rows:
+        if row.get("Product Family") != "Amazon OpenSearch Service Instance" or not _is_region_row(row):
+            continue
+        if row.get("Unit") != "Hrs" or not _OPENSEARCH_USAGE_RE.match(row.get("usageType") or ""):
+            continue
+        instance_type = row.get("Instance Type") or ""
+        price = _on_demand_price(row)
+        if not instance_type or price is None:
+            continue
+        memory_raw = _first(row, "Memory (GiB)")
+        memory = None
+        if memory_raw:
+            try:
+                memory = float(memory_raw.replace(",", ""))
+            except ValueError:
+                memory = None
+        record = _record_for(
+            records, instance_type, vcpu=_parse_vcpu(row.get("vCPU")), memory_gib=memory
+        )
+        block = record["pricing"].setdefault(region_key, {})
+        _fold_pair(block, _hour_pair("", price), "OpenSearch", region_key, row)
+    return records
+
+
+_REDSHIFT_USAGE_RE = re.compile(rf"^{_P}Node:(.+)$")
+
+
+def extract_redshift_records(
+    rows: Iterator[dict[str, str]], region_key: str, records: dict[str, dict[str, Any]]
+) -> dict[str, dict[str, Any]]:
+    """
+    Fold one Region's Redshift on-demand node rows into ``records[node_type]``.
+
+    Reserved nodes, Serverless, Concurrency Scaling and Managed Storage are
+    other Product Families / terms and are not stored.
+
+    Written to ``reference/redshift-pricing.json`` (``AmazonRedshift`` offer).
+    """
+    for row in rows:
+        if row.get("Product Family") != "Compute Instance" or not _is_region_row(row):
+            continue
+        if row.get("Unit") != "Hrs":
+            continue
+        match = _REDSHIFT_USAGE_RE.match(row.get("usageType") or "")
+        price = _on_demand_price(row)
+        if not match or price is None:
+            continue
+        record = _record_for(
+            records,
+            match.group(1),
+            vcpu=_parse_vcpu(row.get("vCPU")),
+            memory_gib=_parse_memory_gib(row.get("Memory")),
+            storage=(row.get("Storage") or None),
+        )
+        block = record["pricing"].setdefault(region_key, {})
+        _fold_pair(block, _hour_pair("", price), "Redshift", region_key, row)
+    return records
+
+
+def _database_instance_extractor(
+    label: str,
+) -> Callable[[Iterator[dict[str, str]], str, dict[str, dict[str, Any]]], dict[str, dict[str, Any]]]:
+    """Build the Neptune / DocumentDB extractor: same feed layout, different offer."""
+
+    def extract(
+        rows: Iterator[dict[str, str]], region_key: str, records: dict[str, dict[str, Any]]
+    ) -> dict[str, dict[str, Any]]:
+        for row in rows:
+            if row.get("Product Family") != "Database Instance" or not _is_region_row(row):
+                continue
+            if row.get("Unit") != "Hrs":
+                continue
+            usage = _strip_region_prefix(row.get("usageType") or "")
+            if usage.startswith("InstanceUsageIOOptimized:"):
+                prefix = "io_optimized_"
+            elif usage.startswith("InstanceUsage:"):
+                prefix = ""
+            else:
+                continue
+            instance_class = row.get("Instance Type") or ""
+            price = _on_demand_price(row)
+            if not instance_class or price is None:
+                continue
+            record = _record_for(
+                records,
+                instance_class,
+                vcpu=_parse_vcpu(row.get("vCPU")),
+                memory_gib=_parse_memory_gib(row.get("Memory")),
+                family=(_first(row, "Instance Family", "Instance Type Family") or None),
+            )
+            block = record["pricing"].setdefault(region_key, {})
+            _fold_pair(block, _hour_pair(prefix, price), label, region_key, row)
+        return records
+
+    extract.__doc__ = (
+        f"Fold one Region's {label} instance rows into ``records[db_class]['pricing'][region]``.\n\n"
+        "``on_demand_*`` is the Standard (pay-per-use I/O) rate -- the configuration the\n"
+        "exporter has always priced. ``io_optimized_on_demand_*`` is the separately published\n"
+        "I/O-Optimized row. A class with no row for a configuration has no field for it:\n"
+        "nothing is scaled from a neighbouring size."
+    )
+    return extract
+
+
+extract_neptune_records = _database_instance_extractor("Neptune")
+extract_neptune_records.__name__ = "extract_neptune_records"
+extract_documentdb_records = _database_instance_extractor("DocumentDB")
+extract_documentdb_records.__name__ = "extract_documentdb_records"
+
+
+#: SageMaker prices the same ``ml.*`` type differently per component, so each
+#: component gets its own fields. The hand-built file held one number per type
+#: and applied it to notebooks, training jobs and endpoints alike.
+_SAGEMAKER_COMPONENTS: dict[str, str] = {
+    "Notebk": "notebook",
+    "Train": "training",
+    "Host": "hosting",
+    "Processing": "processing",
+    "Tsform": "batch_transform",
+}
+_SAGEMAKER_USAGE_RE = re.compile(rf"^{_P}(Notebk|Train|Host|Processing|Tsform):(ml\.[a-z0-9-]+\.[a-z0-9]+)$")
+
+
+def extract_sagemaker_records(
+    rows: Iterator[dict[str, str]], region_key: str, records: dict[str, dict[str, Any]]
+) -> dict[str, dict[str, Any]]:
+    """
+    Fold one Region's SageMaker ``ML Instance`` rows into ``records[ml.type]``.
+
+    Fields: ``{notebook|training|hosting|processing|batch_transform}_on_demand_{hourly,monthly}_usd``.
+    Studio, RStudio, async inference and HyperPod cluster usage types are
+    different components and are not stored. ``on_demand_hourly_usd`` is added
+    afterwards only where every published component agrees (see
+    :func:`_sagemaker_single_rate`); choosing one component's rate for another
+    is a substitution.
+
+    Written to ``reference/sagemaker-pricing.json`` (``AmazonSageMaker`` offer).
+    """
+    for row in rows:
+        if row.get("Product Family") != "ML Instance" or not _is_region_row(row):
+            continue
+        if row.get("Unit") != "Hrs":
+            continue
+        match = _SAGEMAKER_USAGE_RE.match(row.get("usageType") or "")
+        price = _on_demand_price(row)
+        if not match or price is None:
+            continue
+        component = _SAGEMAKER_COMPONENTS[match.group(1)]
+        gpu_raw = _first(row, "GPU")
+        record = _record_for(
+            records,
+            match.group(2),
+            vcpu=_parse_vcpu(_first(row, "V CPU", "vCPU")),
+            memory_gib=_parse_memory_gib(row.get("Memory")),
+            gpu=(int(gpu_raw) if gpu_raw.isdigit() else None),
+        )
+        block = record["pricing"].setdefault(region_key, {})
+        _fold_pair(block, _hour_pair(f"{component}_", price), "SageMaker", region_key, row)
+    return records
+
+
+def _sagemaker_single_rate(records: dict[str, dict[str, Any]]) -> None:
+    """
+    Add the legacy single ``on_demand_hourly_usd`` where it is unambiguous.
+
+    ``sagemaker_export.py`` still reads one rate per ``ml.*`` type and applies it
+    to notebooks, training jobs and endpoints. The field is written ONLY when
+    every component the feed publishes for that type and Region has the same
+    hourly price, so the single number is true of whichever component the
+    exporter applies it to. Where components differ (``ml.t3.medium`` notebook
+    vs hosting) no field is written and the exporter reports N/A rather than
+    pick one component's rate for another. Removed with the exporter migration.
+    """
+    for record in records.values():
+        for block in record["pricing"].values():
+            hourly = {
+                value
+                for key, value in block.items()
+                if key.endswith("_on_demand_hourly_usd") and value is not None
+            }
+            if len(hourly) == 1:
+                block.update(_hour_pair("", next(iter(hourly))))
+
+
+# =============================================================================
+# RDS DATABASE STORAGE (Issue #319)
+# =============================================================================
+
+
+def rds_storage_key(
+    engine: str,
+    edition: str,
+    license_model: str,
+    volume_type: str,
+    deployment: str,
+    deployment_model: str,
+) -> str:
+    """
+    Build the RDS storage rate key from the feed's own dimensions.
+
+    The arguments are the feed's ``Database Engine``, ``Database Edition``,
+    ``License Model``, ``Volume Type``, ``Deployment Option`` and
+    ``Deployment Model`` (``Custom`` for RDS Custom, empty otherwise) columns;
+    ``edition`` and ``license_model`` are empty where the feed leaves them so.
+    Single-AZ, Multi-AZ, Multi-AZ (readable standbys) and SQL Server Mirror are
+    distinct ``deployment`` values with their own rows. Edition is part of the
+    key because RDS Custom for SQL Server prices storage differently by edition.
+    """
+    return RDS_KEY_SEP.join(
+        (engine, edition, license_model, volume_type, deployment, deployment_model)
+    )
+
+
+def extract_rds_storage_rates(
+    rows: Iterator[dict[str, str]], region_key: str, rates_by_region: dict[str, dict[str, Any]]
+) -> dict[str, dict[str, Any]]:
+    """
+    Fold one Region's ``Database Storage`` rows into ``{rate_key: USD/GB-month}``.
+
+    RDS storage has its own rows (``RDS:GP3-Storage``, ``Aurora:StorageUsage``,
+    ...) at rates that differ from EBS's, so an RDS instance is never priced
+    from ``ebs-pricing.json``. Provisioned-IOPS and throughput charges and
+    Aurora I/O request charges are other units and are not stored here.
+
+    Written to ``reference/rds-storage-pricing.json`` (``AmazonRDS`` offer).
+    """
+    block = rates_by_region.setdefault(region_key, {})
+    for row in rows:
+        if row.get("Product Family") != "Database Storage" or not _is_region_row(row):
+            continue
+        if row.get("Unit") not in _STORAGE_UNITS:
+            continue
+        engine = row.get("Database Engine") or ""
+        volume_type = row.get("Volume Type") or ""
+        deployment = row.get("Deployment Option") or ""
+        price = _on_demand_price(row)
+        if not (engine and volume_type and deployment) or price is None:
+            continue
+        key = rds_storage_key(
+            engine,
+            row.get("Database Edition") or "",
+            row.get("License Model") or "",
+            volume_type,
+            deployment,
+            row.get("Deployment Model") or "",
+        )
+        _put_rate(block, key, price, "RDS storage", region_key, row)
+    return rates_by_region
+
+
+# =============================================================================
+# DATASET REGISTRY
+# =============================================================================
+
+
+@dataclass(frozen=True)
+class Dataset:
+    """
+    One bundled ``reference/`` file and the extractor that generates it.
+
+    Several datasets can share one offer (``AmazonEC2`` yields compute, EBS,
+    NAT gateway and Dedicated Host files), so the feed is streamed once per
+    Region and each row is offered to every dataset whose ``families`` match.
+
+    Attributes:
+        name: Stable identifier, used in provenance and ``--dataset``.
+        offer_code: Price List offer the rows come from.
+        filename: File under ``reference/``.
+        extractor: ``extractor(rows, region_key, accumulator)``.
+        layout: ``"records"`` (``records[name]['pricing'][region]``) or
+            ``"flat"`` (``regions[region][key]``).
+        families: Feed ``Product Family`` values this extractor reads; rows of
+            other families are never offered to it.
+        unit: Human-readable unit of a flat rate.
+        sku_filters: The row selection, recorded in the snapshot.
+        legacy_view: For flat datasets, the function that builds the
+            us-east-1 ``rates`` block the not-yet-migrated exporters read.
+            ``None`` means the file has no such block.
+    """
+
+    name: str
+    offer_code: str
+    filename: str
+    extractor: Callable[..., dict[str, Any]]
+    layout: str
+    families: frozenset
+    unit: str = ""
+    sku_filters: dict[str, Any] = field(default_factory=dict)
+    legacy_view: Callable[[dict[str, Any]], dict[str, Any]] | None = None
+    finalize: Callable[[dict[str, Any]], None] | None = None
+
+
+def _identity(rates: dict[str, Any]) -> dict[str, Any]:
+    """Compatibility view: the Region's rates minus any withheld (``None``) key."""
+    return {key: value for key, value in rates.items() if value is not None}
+
+
+_ON_DEMAND = {"TermType": "OnDemand"}
+
+DATASETS: dict[str, Dataset] = {
+    d.name: d
+    for d in (
+        Dataset(
+            "ec2", "AmazonEC2", "ec2-pricing.json", extract_ec2_records, "records",
+            frozenset(EC2_PRODUCT_FAMILIES),
+            sku_filters={
+                "on_demand": dict(EC2_ONDEMAND_FILTERS),
+                "reserved_1yr": dict(EC2_RESERVED_FILTERS),
+                "operating_systems": list(_EC2_OPERATING_SYSTEMS),
+            },
+        ),
+        Dataset(
+            "ebs", "AmazonEC2", "ebs-pricing.json", extract_ebs_rates, "flat",
+            frozenset({"Storage"}), "USD per GB per month",
+            {**_ON_DEMAND, "Product Family": "Storage", "usageType": _EBS_USAGE_RE.pattern,
+             "key": "Volume API Name"},
+            _identity,
+        ),
+        Dataset(
+            "natgw", "AmazonEC2", "natgw-pricing.json", extract_natgw_rates, "flat",
+            frozenset({"NAT Gateway"}), "USD per NAT gateway hour; USD per GB processed",
+            {**_ON_DEMAND, "Product Family": "NAT Gateway",
+             "usageType": [_NATGW_HOURLY_RE.pattern, _NATGW_BYTES_RE.pattern]},
+            _identity,
+        ),
+        Dataset(
+            "dedicated_host", "AmazonEC2", "dedicated-host-pricing.json",
+            extract_dedicated_host_rates, "flat", frozenset({"Dedicated Host"}),
+            "USD per dedicated host per hour; monthly = hourly x 730",
+            {**_ON_DEMAND, "Product Family": "Dedicated Host", "Unit": "Hrs",
+             "usageType": _HOST_USAGE_RE.pattern},
+            _identity,
+        ),
+        Dataset(
+            "rds", "AmazonRDS", "rds-pricing.json", extract_rds_records, "records",
+            frozenset({"Database Instance"}),
+            sku_filters={
+                "on_demand": dict(RDS_ONDEMAND_FILTERS),
+                "excluded_usage_types": ["UnusedBox", "IOOptimized"],
+                "rate_key": "Database Engine|Database Edition|License Model|Deployment Option",
+            },
+        ),
+        Dataset(
+            "rds_storage", "AmazonRDS", "rds-storage-pricing.json", extract_rds_storage_rates,
+            "flat", frozenset({"Database Storage"}), "USD per GB per month",
+            {**_ON_DEMAND, "Product Family": "Database Storage", "Unit": "GB-Mo",
+             "rate_key": "Database Engine|Database Edition|License Model|Volume Type|"
+                        "Deployment Option|Deployment Model"},
+        ),
+        Dataset(
+            "s3", "AmazonS3", "s3-pricing.json", extract_s3_rates, "flat",
+            frozenset({"Storage"}), "USD per GB per month (first pricing tier)",
+            {**_ON_DEMAND, "Product Family": "Storage", "StartingRange": "0",
+             "usageType": sorted(_S3_STORAGE_KEYS),
+             "volume_type_pinned": True},
+            _identity,
+        ),
+        Dataset(
+            "efs", "AmazonEFS", "efs-pricing.json", extract_efs_rates, "flat",
+            frozenset({"Storage", "Provisioned Throughput"}),
+            "USD per GB per month; throughput USD per MiBps-month",
+            {**_ON_DEMAND, "usageType": sorted(_EFS_STORAGE_KEYS) + [_EFS_THROUGHPUT_USAGE]},
+            _identity,
+        ),
+        Dataset(
+            "fsx", "AmazonFSx", "fsx-pricing.json", extract_fsx_rates, "flat",
+            frozenset({"Storage"}), "USD per GB per month (storage and backup only)",
+            {**_ON_DEMAND, "Product Family": "Storage",
+             "rate_key": "File system type|Deployment option|Storage type|Storage tier|usageType"},
+            _fsx_legacy_view,
+        ),
+        Dataset(
+            "elasticache", "AmazonElastiCache", "elasticache-pricing.json",
+            extract_elasticache_records, "records", frozenset({"Cache Instance"}),
+            sku_filters={**_ON_DEMAND, "Product Family": "Cache Instance", "Unit": "Hrs",
+                         "usageType": _ELASTICACHE_USAGE_RE.pattern,
+                         "engines": sorted(_ELASTICACHE_ENGINES)},
+        ),
+        Dataset(
+            "opensearch", "AmazonES", "opensearch-pricing.json", extract_opensearch_records,
+            "records", frozenset({"Amazon OpenSearch Service Instance"}),
+            sku_filters={**_ON_DEMAND, "Unit": "Hrs", "usageType": _OPENSEARCH_USAGE_RE.pattern},
+        ),
+        Dataset(
+            "redshift", "AmazonRedshift", "redshift-pricing.json", extract_redshift_records,
+            "records", frozenset({"Compute Instance"}),
+            sku_filters={**_ON_DEMAND, "Product Family": "Compute Instance", "Unit": "Hrs",
+                         "usageType": _REDSHIFT_USAGE_RE.pattern},
+        ),
+        Dataset(
+            "neptune", "AmazonNeptune", "neptune-pricing.json", extract_neptune_records,
+            "records", frozenset({"Database Instance"}),
+            sku_filters={**_ON_DEMAND, "Product Family": "Database Instance", "Unit": "Hrs",
+                         "usageType": ["InstanceUsage:", "InstanceUsageIOOptimized:"]},
+        ),
+        Dataset(
+            "documentdb", "AmazonDocDB", "documentdb-pricing.json", extract_documentdb_records,
+            "records", frozenset({"Database Instance"}),
+            sku_filters={**_ON_DEMAND, "Product Family": "Database Instance", "Unit": "Hrs",
+                         "usageType": ["InstanceUsage:", "InstanceUsageIOOptimized:"]},
+        ),
+        Dataset(
+            "sagemaker", "AmazonSageMaker", "sagemaker-pricing.json", extract_sagemaker_records,
+            "records", frozenset({"ML Instance"}),
+            sku_filters={**_ON_DEMAND, "Product Family": "ML Instance", "Unit": "Hrs",
+                         "usageType": _SAGEMAKER_USAGE_RE.pattern},
+            finalize=_sagemaker_single_rate,
+        ),
+    )
+}
+
+#: Offer code -> (reference filename, extractor) for the one dataset the RUNTIME
+#: path (``get_pricing``) serves per offer. Unchanged contract; the other
+#: datasets are generated by ``tools/refresh_pricing.py`` and read by exporters
+#: straight from ``reference/``.
+EXTRACTORS: dict[str, tuple[str, Callable[..., dict[str, Any]]]] = {
+    "AmazonEC2": (DATASETS["ec2"].filename, DATASETS["ec2"].extractor),
+    "AmazonRDS": (DATASETS["rds"].filename, DATASETS["rds"].extractor),
+}
+
+#: Region codes StratusScan prices: ordinary Regions only. Local Zone, Wavelength
+#: and Outposts feed entries (``us-east-1-atl-1``, ``us-east-1-wl1-bos1``) do not
+#: match, and StratusScan's own region validation uses the same shape.
+FEED_REGION_RE = re.compile(r"^[a-z]{2}(-[a-z]+)+-\d+$")
+
+#: Regions every dataset must carry rows for. A snapshot where one of these has
+#: no data is rejected, not written (X-M09: GovCloud returning zero records must
+#: never be accepted as a complete pull).
+REQUIRED_REGIONS = ("us-east-1", "us-gov-west-1", "us-gov-east-1")
+
+#: Dataset -> {region: reason} for a Region the feed publishes but where the
+#: dataset legitimately has no rows. Every entry is a claim about AWS's catalog
+#: and needs a reason; an unexplained empty Region is a failed pull.
+KNOWN_EMPTY_REGIONS: dict[str, dict[str, str]] = {
+    "natgw": {
+        "sa-west-1": (
+            "AmazonEC2 feed 20261222214950 publishes no NAT Gateway rows for sa-west-1 "
+            "(13 Storage and 209 Dedicated Host rows, none under Product Family 'NAT Gateway'); "
+            "checked 12.22.2026. A NAT gateway there has no feed price and exports as N/A."
+        ),
+    },
+}
+
+#: Regions pulled at RUNTIME by ``get_pricing`` (see build_snapshot callers).
+FEED_REGIONS = ("us-east-1", "us-gov-west-1")
+
+
+def datasets_for_offer(offer_code: str) -> list[Dataset]:
+    return [d for d in DATASETS.values() if d.offer_code == offer_code]
+
+
+def list_feed_regions(offer_code: str, timeout: float = DEFAULT_TIMEOUT_SECONDS) -> list[str]:
+    """
+    Regions an offer publishes a feed for, restricted to ordinary Regions.
+
+    Read from ``<offer>/current/region_index.json``. The refresh tool pulls
+    exactly this list, so a Region the feed adds is picked up automatically and
+    one it drops is noticed rather than silently kept.
+
+    Raises:
+        FeedError: The index cannot be fetched or parsed.
+    """
+    url = f"{FEED_BASE}/{offer_code}/current/region_index.json"
+    with _open(url, timeout) as response:
+        try:
+            index = json.loads(response.read().decode("utf-8"))
+        except (ValueError, UnicodeDecodeError) as exc:
+            raise FeedError(f"Malformed region index for {offer_code}: {exc}") from exc
+    return sorted(r for r in (index.get("regions") or {}) if FEED_REGION_RE.match(r))
+
+
+def _region_has_data(dataset: Dataset, accumulator: dict[str, Any], region: str) -> bool:
+    if dataset.layout == "flat":
+        return bool(accumulator.get(region))
+    return any(region in (record.get("pricing") or {}) for record in accumulator.values())
+
+
+#: Dataset -> rate keys every pulled Region must carry. A Volume Type label
+#: renamed by AWS would otherwise make a key vanish from every Region and still
+#: leave each Region "non-empty".
+REQUIRED_RATE_KEYS: dict[str, tuple[str, ...]] = {
+    "ebs": ("gp3",),
+    "natgw": ("hourly", "data_processing_per_gb"),
+    "s3": ("STANDARD", "STANDARD_IA", "GLACIER"),
+    "efs": ("regional_standard_per_gb_month",),
+}
+
+
+def check_completeness(
+    dataset: Dataset, accumulator: dict[str, Any], regions: tuple[str, ...] | list[str]
+) -> list[str]:
+    """
+    Describe every way a pull is incomplete for ``dataset``; empty list means complete.
+
+    Two failures are reported: a pulled Region that produced no rows at all
+    (unless it is listed in :data:`KNOWN_EMPTY_REGIONS` for the dataset, with a
+    reason), and a pulled Region missing a key in :data:`REQUIRED_RATE_KEYS`.
+    """
+    excused = KNOWN_EMPTY_REGIONS.get(dataset.name, {})
+    problems = [
+        f"no rows for {region}"
+        for region in regions
+        if not _region_has_data(dataset, accumulator, region) and region not in excused
+    ]
+    if dataset.layout == "flat":
+        for region in regions:
+            block = accumulator.get(region) or {}
+            if not block:
+                continue
+            for key in REQUIRED_RATE_KEYS.get(dataset.name, ()):
+                if block.get(key) is None:
+                    problems.append(f"{region} has no usable '{key}' rate")
+    return problems
+
+
+def _sku_filter_provenance(offer_code: str) -> dict[str, Any]:
+    """The SKU filters an offer's primary extractor applies, recorded in the snapshot."""
+    primary = "rds" if offer_code == "AmazonRDS" else "ec2"
+    return dict(DATASETS[primary].sku_filters)
+
+
+def build_snapshots(
     offer_code: str,
-    regions: tuple[str, ...] = FEED_REGIONS,
+    regions: tuple[str, ...] | list[str] = FEED_REGIONS,
     timeout: float = DEFAULT_TIMEOUT_SECONDS,
     max_seconds: float | None = None,
     progress: Callable[[str], None] | None = None,
-) -> dict[str, Any]:
+    datasets: list[str] | None = None,
+    not_published: list[str] | None = None,
+) -> dict[str, dict[str, Any]]:
     """
-    Build a complete snapshot for one offer by streaming each Region's feed.
-
-    This is the single code path behind both the runtime cache fill and
-    ``tools/refresh_pricing.py``.
+    Build every requested dataset's snapshot from one streaming pass per Region.
 
     Args:
-        offer_code: An offer code present in :data:`EXTRACTORS`.
+        offer_code: Offer to stream.
         regions: Region codes to pull, each from its own feed.
         timeout: Per-socket timeout in seconds.
         max_seconds: Optional wall-clock budget across all Regions.
-        progress: Optional callback for human-readable progress lines. The
-            library never prints (Issue #171); callers decide.
+        progress: Optional progress callback. The library never prints (#171).
+        datasets: Dataset names to build; default is every dataset of the offer.
+        not_published: Regions the caller expected but this offer does not
+            publish, recorded in provenance so a missing Region is explained
+            rather than silent.
 
     Returns:
-        A snapshot dict ready to serialise to ``reference/<file>``.
+        ``{dataset_name: snapshot}``.
 
     Raises:
-        FeedError: Any Region fails to resolve, fetch, or parse. A partial
-            snapshot is never returned -- half a price table looks exactly like
-            a whole one to an exporter.
+        FeedError: A Region fails to resolve, fetch or parse, or a pulled Region
+            produced no rows for a dataset (see :func:`check_completeness`). A
+            partial snapshot is never returned.
     """
-    if offer_code not in EXTRACTORS:
-        raise FeedError(f"No extractor registered for offer {offer_code}")
-
-    _, extractor = EXTRACTORS[offer_code]
+    wanted = [d for d in datasets_for_offer(offer_code) if datasets is None or d.name in datasets]
+    if not wanted:
+        raise FeedError(f"No dataset registered for offer {offer_code}")
+    regions = tuple(regions)
     deadline = None if max_seconds is None else time.monotonic() + max_seconds
 
-    records: dict[str, dict[str, Any]] = {}
+    by_family: dict[str, list[Dataset]] = {}
+    for dataset in wanted:
+        for family in dataset.families:
+            by_family.setdefault(family, []).append(dataset)
+    accumulators: dict[str, dict[str, Any]] = {d.name: {} for d in wanted}
+
     versions: dict[str, str] = {}
     publication_dates: dict[str, str] = {}
     sizes: dict[str, int] = {}
@@ -715,44 +1672,117 @@ def build_snapshot(
                 f"{offer_code} {region}: feed version {version}, "
                 f"{sizes[region]:,} bytes (uncompressed on the wire)"
             )
-        extractor(
-            iter_feed_rows(offer_code, version, region, timeout, deadline),
-            region,
-            records,
+        for row in iter_feed_rows(offer_code, version, region, timeout, deadline):
+            targets = by_family.get(row.get("Product Family") or "")
+            if not targets:
+                continue
+            for dataset in targets:
+                dataset.extractor(iter((row,)), region, accumulators[dataset.name])
+        for dataset in wanted:
+            # Make an empty Region visible as an empty block, not an absent one.
+            if dataset.layout == "flat":
+                accumulators[dataset.name].setdefault(region, {})
+
+    problems = []
+    for dataset in wanted:
+        for issue in check_completeness(dataset, accumulators[dataset.name], regions):
+            problems.append(f"{dataset.name}: {issue}")
+    if problems:
+        raise FeedError(
+            "Incomplete pull -- "
+            + "; ".join(problems)
+            + ". Nothing was accepted."
         )
-        if progress:
-            progress(f"{offer_code} {region}: {len(records):,} records so far")
+
+    for dataset in wanted:
+        if dataset.finalize is not None:
+            dataset.finalize(accumulators[dataset.name])
 
     distinct = set(versions.values())
     if len(distinct) != 1:
-        # Regions normally publish under one stamp. If they diverge mid-refresh,
-        # say so rather than silently stitching two feeds together.
         _LOG.warning(
             "Offer %s published different feed versions per Region: %s", offer_code, versions
         )
     feed_version = sorted(distinct)[-1]
+    retrieved_at = _utc_now_iso()
+    primary_region = "us-east-1" if "us-east-1" in publication_dates else regions[0]
 
-    return {
-        "schema_version": SCHEMA_VERSION,
-        "currency": "USD",
-        "pricing_basis": "monthly",
-        "record_count": len(records),
-        "provenance": {
+    snapshots: dict[str, dict[str, Any]] = {}
+    for dataset in wanted:
+        accumulator = accumulators[dataset.name]
+        provenance: dict[str, Any] = {
             "method": "aws-price-list-bulk-api",
             "offer_code": offer_code,
+            "dataset": dataset.name,
             "feed_version": feed_version,
             "feed_versions_by_region": versions,
-            "feed_publication_date": publication_dates.get(regions[0], ""),
-            "retrieved_at": _utc_now_iso(),
+            "feed_publication_date": publication_dates.get(primary_region, ""),
+            "retrieved_at": retrieved_at,
             "regions": list(regions),
+            "regions_not_published": sorted(not_published or []),
+            "regions_without_rows": {
+                r: reason
+                for r, reason in KNOWN_EMPTY_REGIONS.get(dataset.name, {}).items()
+                if r in regions and not _region_has_data(dataset, accumulator, r)
+            },
             "feed_bytes_by_region": sizes,
-            "sku_filters": _sku_filter_provenance(offer_code),
+            "sku_filters": dataset.sku_filters,
             "hours_per_month": HOURS_PER_MONTH,
             "generator": "tools/refresh_pricing.py",
             "derived_values": "none",
-        },
-        "records": records,
-    }
+        }
+        snapshot: dict[str, Any] = {
+            "schema_version": SCHEMA_VERSION,
+            "source": f"AWS Price List Bulk API public feed, offer {offer_code}",
+            "snapshot_date": retrieved_at[:10],
+            "currency": "USD",
+        }
+        if dataset.layout == "records":
+            snapshot["pricing_basis"] = "monthly"
+            snapshot["record_count"] = len(accumulator)
+            snapshot["provenance"] = provenance
+            snapshot["records"] = accumulator
+        else:
+            snapshot["unit"] = dataset.unit
+            snapshot["record_count"] = sum(len(block) for block in accumulator.values())
+            snapshot["provenance"] = provenance
+            snapshot["regions"] = {r: accumulator[r] for r in sorted(accumulator)}
+            if dataset.legacy_view is not None:
+                snapshot["legacy_rates_region"] = "us-east-1"
+                snapshot["legacy_rates_note"] = (
+                    "Compatibility view of the us-east-1 rows for exporters that have not "
+                    "yet moved to the per-Region 'regions' block. Every value is a "
+                    "published feed row; it is removed when the exporters are migrated."
+                )
+                snapshot["rates"] = dataset.legacy_view(accumulator.get("us-east-1", {}))
+        snapshots[dataset.name] = snapshot
+    return snapshots
+
+
+def build_snapshot(
+    offer_code: str,
+    regions: tuple[str, ...] = FEED_REGIONS,
+    timeout: float = DEFAULT_TIMEOUT_SECONDS,
+    max_seconds: float | None = None,
+    progress: Callable[[str], None] | None = None,
+) -> dict[str, Any]:
+    """
+    Build the runtime snapshot (the offer's :data:`EXTRACTORS` dataset) from the feed.
+
+    This is the code path behind the runtime cache fill; ``tools/refresh_pricing.py``
+    uses :func:`build_snapshots` for every dataset.
+
+    Raises:
+        FeedError: Any Region fails to resolve, fetch, or parse, or comes back
+            empty. A partial snapshot is never returned -- half a price table
+            looks exactly like a whole one to an exporter.
+    """
+    if offer_code not in EXTRACTORS:
+        raise FeedError(f"No extractor registered for offer {offer_code}")
+    primary = "rds" if offer_code == "AmazonRDS" else "ec2"
+    return build_snapshots(
+        offer_code, regions, timeout, max_seconds, progress, datasets=[primary]
+    )[primary]
 
 
 # =============================================================================
