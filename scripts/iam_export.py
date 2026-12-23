@@ -549,7 +549,7 @@ def analyze_trust_policy(trust_policy_doc, current_account_id=None):
             cross_account_text = "No"
 
         return (
-            ", ".join(trusted_entities[:5]) + ("..." if len(trusted_entities) > 5 else ""),
+            _join_capped(trusted_entities) if trusted_entities else "",
             trust_summary,
             cross_account_text,
             ", ".join(services) if services else "None"
@@ -930,7 +930,7 @@ def analyze_policy_document(policy_doc):
         'has_wildcard_resources': 'No',
         'statement_count': 0,
         'condition_usage': 'No',
-        'risk_level': 'Low'
+        'readable': True,
     }
 
     try:
@@ -978,38 +978,16 @@ def analyze_policy_document(policy_doc):
             if 'Condition' in statement:
                 has_conditions = True
 
-        action_list = list(actions)[:10]
-        if len(action_list) > 5:
-            analysis['permission_summary'] = ', '.join(action_list[:5]) + f' (+{len(action_list)-5} more)'
-        else:
-            analysis['permission_summary'] = ', '.join(action_list) if action_list else 'None'
-
-        resource_list = list(resources)
-        if '*' in resource_list:
-            analysis['resource_scope'] = 'All resources (*)'
-        elif len(resource_list) > 3:
-            analysis['resource_scope'] = f'{len(resource_list)} specific resources'
-        else:
-            analysis['resource_scope'] = ', '.join(resource_list[:3]) if resource_list else 'None'
+        # Report the whole Allow action set, sorted so reruns are stable. A cell
+        # that would exceed the Excel limit is cut by _join_capped, which says
+        # so in the cell. (It used to list 5 and claim "+N more" from a list
+        # already cut to 10, and it iterated a set in arbitrary order.)
+        analysis['permission_summary'] = _join_capped(sorted(actions)) if actions else 'None'
+        analysis['resource_scope'] = _join_capped(sorted(resources)) if resources else 'None'
 
         analysis['has_wildcard_actions'] = 'Yes' if has_wildcard_actions else 'No'
         analysis['has_wildcard_resources'] = 'Yes' if has_wildcard_resources else 'No'
         analysis['condition_usage'] = 'Yes' if has_conditions else 'No'
-
-        risk_factors = 0
-        if has_wildcard_actions:
-            risk_factors += 2
-        if has_wildcard_resources:
-            risk_factors += 2
-        if not has_conditions and (has_wildcard_actions or has_wildcard_resources):
-            risk_factors += 1
-
-        if risk_factors >= 4:
-            analysis['risk_level'] = 'High'
-        elif risk_factors >= 2:
-            analysis['risk_level'] = 'Medium'
-        else:
-            analysis['risk_level'] = 'Low'
 
     except Exception as e:
         utils.log_warning(f"Error analyzing policy document: {e}")
@@ -1178,11 +1156,11 @@ def process_managed_policy(iam_client, policy, policy_type):
                 'has_wildcard_resources': 'Unknown',
                 'statement_count': 0,
                 'condition_usage': 'Unknown',
-                'risk_level': 'Unknown'
+                'readable': False,
             }
 
         notes = []
-        if analysis['risk_level'] == 'Unknown':
+        if not analysis.get('readable', True):
             notes.append("Policy document could not be read; analysis columns are Unknown")
         api_count = policy.get('AttachmentCount')
         try:
@@ -1228,7 +1206,6 @@ def process_managed_policy(iam_client, policy, policy_type):
             'Path': path,
             'Description': description,
             'Usage Status': usage_status,
-            'Risk Level': analysis['risk_level'],
             # Appended at the END: the asset registry keys on column positions.
             'Attached To Anything': attached_flag,
             'Collection Note': "; ".join(notes),
@@ -1398,7 +1375,6 @@ def process_inline_policy(iam_client, entity_type, entity_name, policy_name):
             'Path': 'N/A',
             'Description': f"Inline policy attached to {entity_type.lower()}: {entity_name}",
             'Usage Status': 'Used',
-            'Risk Level': analysis['risk_level'],
             'Attached To Anything': 'Yes',
             'Collection Note': '',
         }
@@ -1594,7 +1570,7 @@ def _export_roles_to_excel(role_data, account_id, account_name):
 
 def _export_policies_to_excel(managed_policies, inline_policies, account_id, account_name):
     """
-    Export IAM policy data to Excel file with risk-level color formatting.
+    Export IAM policy data to Excel file.
 
     Args:
         managed_policies: List of managed policy dictionaries
@@ -1633,8 +1609,6 @@ def _export_policies_to_excel(managed_policies, inline_policies, account_id, acc
         if not all_df.empty:
             total_policies = len(all_df)
             unused_policies = len(all_df[all_df['Usage Status'] == 'Unused'])
-            high_risk_policies = len(all_df[all_df['Risk Level'] == 'High'])
-            medium_risk_policies = len(all_df[all_df['Risk Level'] == 'Medium'])
             policies_with_wildcards = len(all_df[(all_df['Has Wildcard Actions'] == 'Yes') | (all_df['Has Wildcard Resources'] == 'Yes')])
             policies_without_conditions = len(all_df[all_df['Condition Usage'] == 'No'])
 
@@ -1663,22 +1637,18 @@ def _export_policies_to_excel(managed_policies, inline_policies, account_id, acc
                     'Customer Managed Policies',
                     'Inline Policies',
                     'Unused Policies',
-                    'High Risk Policies',
-                    'Medium Risk Policies',
                     'Policies with Wildcards',
                     'Policies without Conditions',
                     'Most Attached Policy',
                     'Max Attachments',
                     'Recently Created (30 days)',
-                    'Due for Review (>365 days)'
+                    'Not Updated in Over 365 Days'
                 ],
                 'Count/Value': [
                     total_policies,
                     len(managed_policies),
                     len(inline_policies),
                     unused_policies,
-                    high_risk_policies,
-                    medium_risk_policies,
                     policies_with_wildcards,
                     policies_without_conditions,
                     most_attached,
@@ -1700,32 +1670,11 @@ def _export_policies_to_excel(managed_policies, inline_policies, account_id, acc
         output_path = utils.save_multiple_dataframes_to_excel(data_frames, filename)
 
         if output_path:
-            # Apply openpyxl risk-level color formatting
+            # Neutralize formula-like cells
             try:
                 from openpyxl import load_workbook
-                from openpyxl.styles import PatternFill
 
                 wb = load_workbook(output_path)
-
-                for sheet_name in ['Customer Managed Policies', 'Inline Policies']:
-                    if sheet_name in wb.sheetnames:
-                        ws = wb[sheet_name]
-                        risk_col = None
-
-                        for col in range(1, ws.max_column + 1):
-                            if ws.cell(row=1, column=col).value == 'Risk Level':
-                                risk_col = col
-                                break
-
-                        if risk_col:
-                            for row in range(2, ws.max_row + 1):
-                                risk_value = ws.cell(row=row, column=risk_col).value
-                                if risk_value == 'High':
-                                    ws.cell(row=row, column=risk_col).fill = PatternFill(start_color='FFCCCB', end_color='FFCCCB', fill_type='solid')
-                                elif risk_value == 'Medium':
-                                    ws.cell(row=row, column=risk_col).fill = PatternFill(start_color='FFFFE0', end_color='FFFFE0', fill_type='solid')
-                                elif risk_value == 'Low':
-                                    ws.cell(row=row, column=risk_col).fill = PatternFill(start_color='E0FFE0', end_color='E0FFE0', fill_type='solid')
 
                 for ws in wb.worksheets:
                     utils.neutralize_formula_cells(ws)
@@ -1733,7 +1682,7 @@ def _export_policies_to_excel(managed_policies, inline_policies, account_id, acc
                 utils.secure_output_file(output_path)
 
             except Exception as e:
-                utils.log_warning(f"Could not apply conditional formatting: {e}")
+                utils.log_warning(f"Could not post-process workbook: {e}")
 
             utils.log_success("AWS IAM policy data exported successfully!")
             utils.log_success(f"File location: {output_path}")
@@ -1824,7 +1773,6 @@ def _export_comprehensive_to_excel(users_data, roles_data, policies_data, accoun
                 'IAM Policies',
                 'IAM Policies - Customer Managed',
                 'IAM Policies - Unused',
-                'IAM Policies - High Risk',
                 'IAM Policies - With Wildcards',
                 '',
                 'IAM Groups',
@@ -1849,7 +1797,6 @@ def _export_comprehensive_to_excel(users_data, roles_data, policies_data, accoun
                 len(policies_data),
                 len([p for p in policies_data if p.get('Policy Type') == 'Customer Managed']) if policies_data else 0,
                 len([p for p in policies_data if p.get('Usage Status') == 'Unused']) if policies_data else 0,
-                len([p for p in policies_data if p.get('Risk Level') == 'High']) if policies_data else 0,
                 len([p for p in policies_data if p.get('Has Wildcard Actions') == 'Yes' or p.get('Has Wildcard Resources') == 'Yes']) if policies_data else 0,
                 '',
                 len(groups_data),

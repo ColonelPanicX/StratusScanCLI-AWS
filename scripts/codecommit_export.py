@@ -372,7 +372,7 @@ def generate_summary(repositories: list[dict[str, Any]],
     summary.append({
         'Metric': 'Open Pull Requests',
         'Count': total_prs,
-        'Details': 'Currently open pull requests awaiting review/merge'
+        'Details': 'Pull requests currently in open status'
     })
 
     # Regional distribution

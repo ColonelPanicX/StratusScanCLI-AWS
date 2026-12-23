@@ -18,7 +18,7 @@ auditing and compliance reporting.
 Collected information includes:
 - Organizational structure with complete OU hierarchy
 - Account details with status, email, and organizational placement
-- Service Control Policies with content analysis and risk assessment
+- Service Control Policies with a plain-language summary of each statement's effect, actions, resources and conditions
 - Policy attachments showing which policies apply to which OUs/accounts
 - Root organization configuration and settings
 - Comprehensive summary analytics for governance oversight
@@ -672,17 +672,14 @@ def analyze_scp_content(policy_content):
 
             stmt_summary = f"Statement {i+1}: {effect}"
 
+            # List every action and resource (sorted). An oversized cell is cut
+            # by utils.prepare_dataframe_for_export, which marks the cut in the
+            # cell and records it on the truncation notes sheet.
             if actions:
-                if len(actions) <= 3:
-                    stmt_summary += f" on {', '.join(actions)}"
-                else:
-                    stmt_summary += f" on {len(actions)} actions"
+                stmt_summary += f" on {', '.join(sorted(actions))}"
 
             if resources and resources != ['*']:
-                if len(resources) <= 2:
-                    stmt_summary += f" for {', '.join(resources[:2])}"
-                else:
-                    stmt_summary += f" for {len(resources)} resources"
+                stmt_summary += f" for {', '.join(sorted(resources))}"
 
             if conditions:
                 stmt_summary += " with conditions"

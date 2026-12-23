@@ -570,9 +570,9 @@ def generate_summary(clusters: list[dict[str, Any]],
     public_clusters = len([c for c in clusters if c['Publicly Accessible'] == 'Yes'])
     if public_clusters > 0:
         summary.append({
-            'Metric': '⚠️ Publicly Accessible',
+            'Metric': 'Publicly Accessible Clusters',
             'Count': public_clusters,
-            'Details': f"{public_clusters} clusters are publicly accessible"
+            'Details': 'Clusters whose PubliclyAccessible setting is true'
         })
 
     # Enhanced VPC routing

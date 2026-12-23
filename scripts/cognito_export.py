@@ -722,9 +722,9 @@ def generate_summary(user_pools: list[dict[str, Any]],
 
     if allow_unauth > 0:
         summary.append({
-            'Metric': '⚠️ Identity Pools Allow Unauthenticated',
+            'Metric': 'Identity Pools Allowing Unauthenticated Access',
             'Count': allow_unauth,
-            'Details': 'SECURITY: Pools allowing unauthenticated access - review IAM roles'
+            'Details': 'Identity pools with AllowUnauthenticatedIdentities set to true'
         })
 
     # Clients summary

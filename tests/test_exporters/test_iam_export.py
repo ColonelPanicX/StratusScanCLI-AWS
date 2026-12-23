@@ -6,6 +6,7 @@ Covers:
 - collect_iam_user_information()
 """
 
+import json
 import sys
 from pathlib import Path
 
@@ -578,3 +579,111 @@ class TestComprehensiveWorkbook:
         assert exc.value.code == 1
         assert reported["rtype"] == "iam-comprehensive"
         assert [name for name, _ in reported["scopes"]] == ["iam-groups"]
+
+
+_JUDGMENT_WORDS = ("risk", "severity", "score", "rank", "recommend", "priority", "rating")
+
+
+def _assert_no_judgment_columns(columns):
+    for col in columns:
+        low = col.lower()
+        assert not any(w in low for w in _JUDGMENT_WORDS), f"judgment column present: {col}"
+
+
+class TestNoJudgmentColumns:
+    """North Star: report only, never judge (#332)."""
+
+    @mock_aws
+    def test_policy_rows_have_no_risk_column_and_keep_facts(self):
+        iam = boto3.client("iam", region_name=REGION)
+        iam.create_policy(PolicyName="wild", PolicyDocument=json.dumps({
+            "Version": "2012-10-17",
+            "Statement": [{"Effect": "Allow", "Action": "*", "Resource": "*"}]}))
+        iam.create_user(UserName="u")
+        iam.put_user_policy(UserName="u", PolicyName="inl", PolicyDocument=POLICY_DOC)
+        client = boto3.client("iam", region_name=REGION)
+
+        managed = collect_managed_policies(client)[0]
+        inline = collect_inline_policies(client)[0]
+
+        for row in (managed, inline):
+            _assert_no_judgment_columns(row)
+            for fact in ("Has Wildcard Actions", "Has Wildcard Resources", "Condition Usage",
+                         "Statement Count", "Permission Summary", "Resource Scope"):
+                assert fact in row
+        assert managed["Has Wildcard Actions"] == "Yes"
+        assert managed["Has Wildcard Resources"] == "Yes"
+
+    @mock_aws
+    def test_user_and_role_rows_have_no_judgment_columns(self):
+        iam = boto3.client("iam", region_name=REGION)
+        iam.create_user(UserName="u")
+        iam.create_role(RoleName="r", AssumeRolePolicyDocument=TRUST)
+        _assert_no_judgment_columns(collect_iam_user_information()[0])
+        _assert_no_judgment_columns(collect_iam_role_information()[0])
+
+    @mock_aws
+    def test_policies_workbook_and_summary_have_no_judgment_columns(self, monkeypatch, tmp_path):
+        iam = boto3.client("iam", region_name=REGION)
+        iam.create_policy(PolicyName="p", PolicyDocument=POLICY_DOC)
+        iam.create_user(UserName="u")
+        iam.put_user_policy(UserName="u", PolicyName="inl", PolicyDocument=POLICY_DOC)
+        client = boto3.client("iam", region_name=REGION)
+        captured = {}
+
+        def fake_save(frames, filename):
+            captured["frames"] = frames
+            return None
+
+        monkeypatch.setattr(iam_export.utils, "save_multiple_dataframes_to_excel", fake_save)
+        iam_export._export_policies_to_excel(
+            collect_managed_policies(client), collect_inline_policies(client), "123456789012", "TEST")
+
+        for name, df in captured["frames"].items():
+            _assert_no_judgment_columns(df.columns)
+            if name == "Summary":
+                _assert_no_judgment_columns(df["Metric"])
+                assert not any("Review" in m for m in df["Metric"])
+
+
+class TestLargePolicyReportedInFull:
+    """X-M06: summaries used to show 5 actions and under-count the rest (#332)."""
+
+    @mock_aws
+    def test_every_action_and_resource_reported(self):
+        iam = boto3.client("iam", region_name=REGION)
+        actions = [f"s3:Action{i:03d}" for i in range(120)]
+        resources = [f"arn:aws:s3:::bucket-{i:03d}/*" for i in range(20)]
+        doc = json.dumps({"Version": "2012-10-17", "Statement": [
+            {"Effect": "Allow", "Action": actions[:60], "Resource": resources[:10]},
+            {"Effect": "Allow", "Action": actions[60:], "Resource": resources[10:]}]})
+        iam.create_policy(PolicyName="big", PolicyDocument=doc)
+
+        row = collect_managed_policies(boto3.client("iam", region_name=REGION))[0]
+
+        assert row["Permission Summary"].split(", ") == sorted(actions)
+        assert row["Resource Scope"].split(", ") == sorted(resources)
+        assert "more" not in row["Permission Summary"]
+
+    def test_cut_at_cell_limit_is_stated_in_the_cell(self):
+        actions = [f"svc:Action{i:05d}" for i in range(5000)]
+        doc = {"Statement": [{"Effect": "Allow", "Action": actions, "Resource": "*"}]}
+        out = iam_export.analyze_policy_document(doc)["permission_summary"]
+        assert "list truncated at the Excel cell limit" in out
+        assert len(out) < 32767
+
+    def test_unreadable_document_is_flagged_not_scored(self):
+        assert iam_export.analyze_policy_document({})["readable"] is True
+        assert "risk_level" not in iam_export.analyze_policy_document({})
+
+    @mock_aws
+    def test_long_trust_policy_entities_not_cut_at_five(self):
+        iam = boto3.client("iam", region_name=REGION)
+        services = [f"svc{i}.amazonaws.com" for i in range(8)]
+        trust = json.dumps({"Version": "2012-10-17", "Statement": [
+            {"Effect": "Allow", "Principal": {"Service": services}, "Action": "sts:AssumeRole"}]})
+        iam.create_role(RoleName="many", AssumeRolePolicyDocument=trust)
+        row = collect_iam_role_information()[0]
+        for svc in services:
+            assert svc in row["Trusted Entities"]
+        assert "..." not in row["Trusted Entities"]

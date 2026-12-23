@@ -675,13 +675,13 @@ def generate_summary(notebooks: list[dict[str, Any]],
         'Details': f'Running: {running_notebooks}'
     })
 
-    # Internet access warning
+    # Direct internet access count
     direct_internet = sum(1 for n in notebooks if n.get('Direct Internet Access', '') == 'Enabled')
     if direct_internet > 0:
         summary.append({
-            'Metric': '⚠️ Notebooks with Direct Internet',
+            'Metric': 'Notebooks with Direct Internet Access',
             'Count': direct_internet,
-            'Details': 'SECURITY: Consider VPC-only access for production notebooks'
+            'Details': 'Notebook instances whose Direct Internet Access setting is Enabled'
         })
 
     # Training jobs summary

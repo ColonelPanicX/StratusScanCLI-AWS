@@ -129,3 +129,31 @@ class TestSilentCollectionFailureRegression:
 
         assert domains == []
         assert [r for r, _ in failed_regions] == [REGION]
+
+
+class TestPublicAccessRule:
+    """#332: Public Access states a derived fact, with no advice text."""
+
+    @staticmethod
+    def _policy(**stmt):
+        import json
+        base = {"Effect": "Allow", "Principal": {"AWS": "*"}, "Action": "es:*", "Resource": "*"}
+        base.update(stmt)
+        return json.dumps({"Version": "2012-10-17", "Statement": [base]})
+
+    @mock_aws
+    @pytest.mark.parametrize("stmt,expected", [
+        ({}, "Yes"),
+        ({"Principal": "*"}, "Yes"),
+        ({"Condition": {"IpAddress": {"aws:SourceIp": "10.0.0.0/8"}}}, "Conditional"),
+        ({"Principal": {"AWS": "arn:aws:iam::123456789012:root"}}, "No"),
+        ({"Effect": "Deny"}, "No"),
+    ])
+    def test_rule(self, stmt, expected):
+        client = boto3.client("opensearch", region_name=REGION)
+        client.create_domain(DomainName="dom", AccessPolicies=self._policy(**stmt))
+
+        row = scan_opensearch_domains_in_region(REGION)[0]
+
+        assert row["Public Access"] == expected
+        assert "Review" not in row["Public Access"]

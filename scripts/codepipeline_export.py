@@ -392,7 +392,7 @@ def generate_summary(pipelines: list[dict[str, Any]],
     webhook_errors = sum(1 for w in webhooks if w.get('Error Code', 'None') != 'None')
     if webhook_errors > 0:
         summary.append({
-            'Metric': '⚠️ Webhooks with Errors',
+            'Metric': 'Webhooks with Errors',
             'Count': webhook_errors,
             'Details': 'Webhooks experiencing delivery or authentication issues'
         })

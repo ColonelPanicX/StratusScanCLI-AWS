@@ -6550,10 +6550,6 @@ def calculate_nat_gateway_monthly_cost(
         "total": round(total_cost, 2),
         "hours": hours_per_month,
         "data_processed_gb": data_processed_gb,
-        "warning": (
-            "NAT Gateway costs can be significant - "
-            "consider alternatives for dev/test environments"
-        ),
     }
 
     logging.getLogger("stratusscan.utils").debug(
@@ -6563,107 +6559,6 @@ def calculate_nat_gateway_monthly_cost(
         data_processed_gb,
     )
     return result
-
-
-def generate_cost_optimization_recommendations(
-    resource_type: str,
-    resource_data: dict[str, Any],
-) -> list[str]:
-    """
-    Generate cost optimization recommendations for AWS resources.
-
-    This function analyzes resource configurations and suggests potential
-    cost savings opportunities.
-
-    Args:
-        resource_type: Type of resource ('ec2', 'rds', 's3', 'vpc', etc.)
-        resource_data: Dictionary containing resource configuration details
-
-    Returns:
-        list: List of recommendation strings
-
-    Example:
-        >>> recommendations = generate_cost_optimization_recommendations(
-        ...     'ec2',
-        ...     {'state': 'stopped', 'instance_type': 't3.large', 'days_stopped': 30}
-        ... )
-        >>> for rec in recommendations:
-        ...     print(f"- {rec}")
-
-    Note:
-        - Recommendations are general guidelines, not specific financial advice
-        - Consider business requirements before implementing changes
-    """
-    recommendations = []
-
-    if resource_type == "ec2":
-        state = resource_data.get("state", "").lower()
-        instance_type = resource_data.get("instance_type", "")
-        days_stopped = resource_data.get("days_stopped", 0)
-
-        if state == "stopped" and days_stopped > 7:
-            recommendations.append(
-                f"Instance stopped for {days_stopped} days - consider terminating if no longer needed"
-            )
-
-        if instance_type.startswith("t2."):
-            recommendations.append(
-                "Consider upgrading to t3 instance family for better price/performance"
-            )
-
-        if resource_data.get("ebs_optimized", False) and instance_type.startswith("t3."):
-            recommendations.append(
-                "EBS-optimized is included free for t3 instances - no change needed"
-            )
-
-    elif resource_type == "rds":
-        multi_az = resource_data.get("multi_az", False)
-        environment = resource_data.get("environment", "").lower()
-
-        if multi_az and environment in ["dev", "test", "staging"]:
-            recommendations.append(
-                "Multi-AZ enabled in non-production environment - consider single-AZ for cost savings"
-            )
-
-        backup_retention = resource_data.get("backup_retention_period", 0)
-        if backup_retention > 7 and environment in ["dev", "test"]:
-            recommendations.append(
-                f"Backup retention is {backup_retention} days - consider reducing for non-production"
-            )
-
-    elif resource_type == "s3":
-        storage_class = resource_data.get("storage_class", "STANDARD")
-        size_gb = resource_data.get("size_gb", 0)
-        last_accessed = resource_data.get("days_since_last_access", 0)
-
-        if storage_class == "STANDARD" and last_accessed > 90:
-            recommendations.append(
-                "Objects not accessed in 90+ days - consider moving to STANDARD_IA or GLACIER"
-            )
-
-        if storage_class == "STANDARD" and size_gb > 1000:
-            recommendations.append(
-                "Large bucket - consider enabling Intelligent-Tiering for automatic cost optimization"
-            )
-
-    elif resource_type == "nat_gateway":
-        data_processed_gb = resource_data.get("data_processed_gb", 0)
-        environment = resource_data.get("environment", "").lower()
-
-        if environment in ["dev", "test"]:
-            recommendations.append(
-                "NAT Gateway in non-production - consider NAT instances or removing for cost savings"
-            )
-
-        if data_processed_gb > 5000:
-            recommendations.append(
-                "High data transfer - verify traffic patterns and consider VPC endpoints for AWS services"
-            )
-
-    if not recommendations:
-        recommendations.append("No specific cost optimization recommendations at this time")
-
-    return recommendations
 
 
 # ============================================================================

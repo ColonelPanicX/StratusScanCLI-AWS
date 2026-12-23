@@ -169,14 +169,28 @@ def _build_domain_row(domain: dict[str, Any], region: str, pricing_data: dict[st
     if access_policies != 'N/A':
         try:
             policy_json = json.loads(access_policies)
-            # Check if policy allows public access
+            # Rule (stated in the Summary sheet): an Allow statement whose
+            # Principal is "*" (or AWS "*"): 'Yes' with no Condition,
+            # 'Conditional' when the statement has a Condition, else 'No'.
             statements = policy_json.get('Statement', [])
+            if isinstance(statements, dict):
+                statements = [statements]
             public_access = 'No'
             for statement in statements:
+                if statement.get('Effect') != 'Allow':
+                    continue
                 principal = statement.get('Principal', {})
-                if principal == '*' or principal.get('AWS') == '*':
-                    public_access = 'Yes - Review Policy'
-                    break
+                aws_principal = principal.get('AWS') if isinstance(principal, dict) else None
+                if isinstance(aws_principal, list):
+                    wildcard = '*' in aws_principal
+                else:
+                    wildcard = aws_principal == '*'
+                if principal == '*' or wildcard:
+                    if statement.get('Condition'):
+                        public_access = 'Conditional'
+                    else:
+                        public_access = 'Yes'
+                        break
         except Exception:
             public_access = 'Unknown'
     else:
@@ -485,13 +499,17 @@ def generate_summary(domains: list[dict[str, Any]]) -> list[dict[str, Any]]:
         'Details': f"{warm_storage}/{len(domains)} domains with UltraWarm" if domains else "N/A"
     })
 
-    # Public access warning
-    public_access = len([d for d in domains if 'Yes' in d['Public Access']])
+    # Public Access: count of domains matching the rule below
+    public_access = len([d for d in domains if d['Public Access'] == 'Yes'])
     if public_access > 0:
         summary.append({
-            'Metric': '⚠️ Public Access Detected',
+            'Metric': 'Domains with Wildcard-Principal Access Policy',
             'Count': public_access,
-            'Details': f"{public_access} domains may have public access - review policies"
+            'Details': (
+                "Domains whose access policy has an Allow statement with Principal \"*\" "
+                "(or AWS \"*\") and no Condition. Domains with a Condition on such a "
+                "statement are marked Conditional in the Public Access column."
+            )
         })
 
     # Total storage

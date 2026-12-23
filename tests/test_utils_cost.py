@@ -15,7 +15,6 @@ from utils import (
     _estimate_excel_size,
     calculate_nat_gateway_monthly_cost,
     estimate_s3_monthly_cost,
-    generate_cost_optimization_recommendations,
 )
 
 # ---------------------------------------------------------------------------
@@ -116,41 +115,5 @@ class TestCalculateNatGatewayMonthlyCost:
 
     def test_result_has_required_keys(self):
         result = calculate_nat_gateway_monthly_cost()
-        for key in ("hourly_cost", "data_processing_cost", "total", "hours", "data_processed_gb", "warning"):
+        for key in ("hourly_cost", "data_processing_cost", "total", "hours", "data_processed_gb"):
             assert key in result
-
-
-# ---------------------------------------------------------------------------
-# generate_cost_optimization_recommendations
-# ---------------------------------------------------------------------------
-
-
-class TestGenerateCostOptimizationRecommendations:
-    def test_ec2_stopped_instance_recommendation(self):
-        recs = generate_cost_optimization_recommendations(
-            "ec2", {"state": "stopped", "instance_type": "t3.large", "days_stopped": 30}
-        )
-        assert any("stopped" in r.lower() for r in recs)
-
-    def test_ec2_t2_upgrade_recommendation(self):
-        recs = generate_cost_optimization_recommendations(
-            "ec2", {"state": "running", "instance_type": "t2.medium", "days_stopped": 0}
-        )
-        assert any("t3" in r for r in recs)
-
-    def test_rds_multiaz_nonprod_recommendation(self):
-        recs = generate_cost_optimization_recommendations(
-            "rds", {"multi_az": True, "environment": "dev", "backup_retention_period": 3}
-        )
-        assert any("multi-az" in r.lower() or "single-az" in r.lower() for r in recs)
-
-    def test_s3_cold_data_recommendation(self):
-        recs = generate_cost_optimization_recommendations(
-            "s3", {"storage_class": "STANDARD", "size_gb": 100, "days_since_last_access": 120}
-        )
-        assert any("glacier" in r.lower() or "standard_ia" in r.lower() for r in recs)
-
-    def test_unknown_resource_type_returns_default(self):
-        recs = generate_cost_optimization_recommendations("unknown_service", {})
-        assert len(recs) == 1
-        assert "no specific" in recs[0].lower()

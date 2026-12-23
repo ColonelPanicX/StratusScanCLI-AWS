@@ -319,9 +319,9 @@ def generate_summary(projects: list[dict[str, Any]],
     privileged_projects = sum(1 for p in projects if p.get('Privileged Mode', False))
     if privileged_projects > 0:
         summary.append({
-            'Metric': '⚠️ Projects with Privileged Mode',
+            'Metric': 'Projects with Privileged Mode',
             'Count': privileged_projects,
-            'Details': 'SECURITY: Docker privileged mode enabled - review necessity'
+            'Details': 'Build projects with Docker privileged mode enabled'
         })
 
     # Builds summary
