@@ -8,6 +8,17 @@
   },
   "agency_name": "YOUR-AGENCY",
   "default_regions": ["us-east-1", "us-west-2"],
+  "enabled_services": {
+    "__comment": "Set \"enabled\": false to make exporters skip a service (for example when the account has no Business or Enterprise support plan). A service with no entry is enabled.",
+    "trusted_advisor": {
+      "enabled": true,
+      "note": "Requires Business or Enterprise support plan"
+    },
+    "cost_explorer": {
+      "enabled": true,
+      "note": "Not available in GovCloud"
+    }
+  },
   "output_settings": {
     "__comment": "format: xlsx (requires openpyxl) or csv. destination: 'local' (saves to output/) or 's3' (uploads to the bucket below, then deletes the local copy on success). skip_empty_exports: when true, an exporter that finds no resources writes no spreadsheet (the run report still records it as 'ran, 0 assets'). Set via 'python configure.py' -> Output Settings.",
     "format": "xlsx",

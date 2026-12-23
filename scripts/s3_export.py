@@ -314,7 +314,8 @@ def _load_s3_standard_rate() -> Optional[float]:
         return None
 
 
-def _build_bucket_row(bucket, region, storage_lens_data, standard_rate, account_id):
+def _build_bucket_row(bucket, region, storage_lens_data, standard_rate, account_id,
+                      skip_size=False):
     """
     Build the export row for a single S3 bucket.
 
@@ -330,12 +331,27 @@ def _build_bucket_row(bucket, region, storage_lens_data, standard_rate, account_
         storage_lens_data (dict): Bucket-name-keyed Storage Lens/CloudWatch metrics.
         standard_rate (float): S3 Standard storage rate ($/GB/month).
         account_id (str): AWS account ID (for owner formatting).
+        skip_size (bool): ``--skip-size``: make no size/object-count metric calls
+            and report those columns as 'N/A' (#331, X-L03).
 
     Returns:
         dict: The assembled bucket row.
     """
     bucket_name = bucket.get('Name', 'Unknown')
     creation_date = bucket.get('CreationDate', 'N/A')
+
+    if skip_size:
+        return {
+            'Bucket Name': bucket_name,
+            'Region': region,
+            'Creation Date': creation_date,
+            'Object Count': 'N/A',
+            'Size (MB)': 'N/A',
+            'Size Source': 'Skipped (--skip-size)',
+            'Owner': utils.get_account_name_formatted(account_id),
+            'Monthly Cost (On-Demand)': 'N/A',
+            'Cost Note': 'Size skipped (--skip-size)',
+        }
 
     # Initialize size and object count
     size_bytes = 0
@@ -384,7 +400,7 @@ def _build_bucket_row(bucket, region, storage_lens_data, standard_rate, account_
     }
 
 
-def get_s3_buckets_info(use_storage_lens=False, target_region=None):
+def get_s3_buckets_info(use_storage_lens=False, target_region=None, skip_size=False):
     """
     Collect information about S3 buckets across AWS regions or a specific AWS region.
 
@@ -400,6 +416,7 @@ def get_s3_buckets_info(use_storage_lens=False, target_region=None):
     Args:
         use_storage_lens (bool): Whether to try using Storage Lens for size metrics
         target_region (str): Specific AWS region to target or None for all AWS regions
+        skip_size (bool): Make no Storage Lens / CloudWatch size or count calls
 
     Returns:
         tuple: (buckets_info, failed_buckets)
@@ -428,7 +445,7 @@ def get_s3_buckets_info(use_storage_lens=False, target_region=None):
         return [], []
 
     # Try to get Storage Lens data if requested
-    if use_storage_lens:
+    if use_storage_lens and not skip_size:
         storage_lens_data = get_latest_storage_lens_data(account_id)
 
     # Get the list of all buckets. Not guarded here — a failure must propagate
@@ -475,7 +492,8 @@ def get_s3_buckets_info(use_storage_lens=False, target_region=None):
 
         try:
             bucket_info = _build_bucket_row(
-                bucket, region, storage_lens_data, standard_rate, account_id
+                bucket, region, storage_lens_data, standard_rate, account_id,
+                skip_size=skip_size,
             )
         except Exception as e:
             skipped += 1
@@ -708,7 +726,7 @@ def main():
         target_region = None
 
     utils.log_info("Checking for S3 Storage Lens availability in AWS...")
-    use_storage_lens = check_storage_lens_availability()
+    use_storage_lens = False if args.skip_size else check_storage_lens_availability()
 
     utils.log_info("Collecting S3 bucket information" +
           (f" for AWS region: {target_region}" if target_region else " across all AWS regions") +
@@ -717,7 +735,8 @@ def main():
 
     # Get information about S3 buckets in AWS
     buckets_info, failed_buckets = get_s3_buckets_info(
-        use_storage_lens=use_storage_lens, target_region=target_region
+        use_storage_lens=use_storage_lens, target_region=target_region,
+        skip_size=args.skip_size,
     )
 
     # Check if we found any buckets. A genuinely empty account (no failures,

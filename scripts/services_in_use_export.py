@@ -918,6 +918,23 @@ def _is_not_in_use_error(exc: Exception) -> bool:
     return bool("accessdeniedexception" in msg and "listaccounts" in msg)
 
 
+def _discovery_max_workers(default: int = 3) -> int:
+    """Worker count from advanced_settings.concurrent_scanning (#331, X-L01).
+
+    ``config_value`` does literal key lookup, so the nested setting must be read
+    through its ``section`` argument; a dotted key never matched.
+    """
+    cfg = utils.config_value("concurrent_scanning", {}, section="advanced_settings") or {}
+    if not isinstance(cfg, dict):
+        return default
+    if cfg.get("enabled") is False:
+        return 1
+    try:
+        return max(1, int(cfg.get("max_workers", default)))
+    except (TypeError, ValueError):
+        return default
+
+
 def _start_heartbeat(service_name: str):
     """
     Start a background thread that prints a 'still scanning' line every 5 seconds.
@@ -1054,8 +1071,7 @@ def discover_services(
                 regional_counts = {}
                 total_count = 0
 
-                concurrent_config = utils.config_value('advanced_settings.concurrent_scanning', default={})
-                max_workers = concurrent_config.get('max_workers', 3)
+                max_workers = _discovery_max_workers()
                 stop_hb, hb_thread = _start_heartbeat(service_name)
                 try:
                     with ThreadPoolExecutor(max_workers=max_workers) as executor:

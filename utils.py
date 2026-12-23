@@ -42,6 +42,7 @@ import time
 import warnings
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import contextmanager
+from dataclasses import dataclass
 from functools import wraps
 from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as _pkg_version
@@ -2637,32 +2638,204 @@ def handle_aws_operation(
 # =============================================================================
 
 
+#: Seconds an exporter child may run before it is killed (#331).
+CHILD_TIMEOUT_SECONDS = 1800
+
+#: ``ChildResult.returncode`` for a child killed at its deadline. Non-zero on
+#: purpose: a timed-out exporter is a failure, never a success (#324, #331).
+CHILD_TIMEOUT_RETURNCODE = -1
+
+
+@dataclass
+class ChildResult:
+    """Outcome of ``run_child_process``. Never raises for a child failure."""
+
+    returncode: int
+    timed_out: bool
+    duration_seconds: float
+
+    @property
+    def ok(self) -> bool:
+        return self.returncode == 0 and not self.timed_out
+
+
+def _kill_process_tree(proc: "subprocess.Popen") -> None:
+    """Kill a child and everything it spawned. Never raises."""
+    try:
+        if os.name == "nt":
+            # CREATE_NEW_PROCESS_GROUP does not make a killable group on Windows;
+            # taskkill /T walks the process tree instead.
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+                timeout=15,
+            )
+        else:
+            import signal
+
+            os.killpg(proc.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError, OSError, subprocess.SubprocessError):
+        pass
+    with contextlib.suppress(OSError):
+        proc.kill()
+
+
+def run_child_process(
+    cmd: list,
+    env: Optional[dict] = None,
+    timeout: Optional[float] = CHILD_TIMEOUT_SECONDS,
+    *,
+    stdout_handler: Optional[Callable[[str], None]] = None,
+    stderr_handler: Optional[Callable[[str], None]] = None,
+    merge_stderr: bool = False,
+    stdin: Any = None,
+    new_session: bool = True,
+) -> ChildResult:
+    """
+    Run a child process with a real wall-clock deadline (#331).
+
+    The deadline is enforced by ``Popen.wait(timeout)``, independent of the
+    child's output pipes, so a child that hangs while holding stdout open, or
+    that spawned a grandchild, is still killed on time. The child starts in its
+    own session (POSIX) or process group (Windows) so the whole tree is killed,
+    not just the direct child.
+
+    Output: with no handler the child inherits this process's stdio (menu use).
+    ``stdout_handler`` / ``stderr_handler`` receive each line (newline
+    included) on a reader thread; ``merge_stderr=True`` sends stderr into the
+    stdout stream.
+
+    ``new_session=True`` (headless and captured launches): Ctrl-C is not
+    delivered to the child, so a KeyboardInterrupt here kills the child tree
+    and then re-raises.
+
+    ``new_session=False`` (interactive menu runs): the child stays in this
+    process's session and process group, so Ctrl-C reaches it directly and
+    questionary / prompt_toolkit keep their controlling terminal. A timeout
+    kills only the direct child. A KeyboardInterrupt waits (bounded) for the
+    child to exit on its own SIGINT, then re-raises.
+
+    Returns a ``ChildResult``; ``timed_out`` children get
+    ``CHILD_TIMEOUT_RETURNCODE``. Raises only OSError if the child cannot start.
+    """
+    popen_kwargs: dict = {}
+    if new_session:
+        if os.name == "nt":
+            popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        else:
+            popen_kwargs["start_new_session"] = True
+
+    capture_out = stdout_handler is not None
+    capture_err = stderr_handler is not None and not merge_stderr
+    if merge_stderr and not capture_out:
+        capture_out = True
+        stdout_handler = lambda _line: None  # noqa: E731
+    if stdin is not None:
+        popen_kwargs["stdin"] = stdin
+
+    started = time.monotonic()
+    proc = subprocess.Popen(
+        cmd,
+        env=env,
+        stdout=subprocess.PIPE if capture_out else None,
+        stderr=(
+            subprocess.STDOUT if merge_stderr else (subprocess.PIPE if capture_err else None)
+        ),
+        text=True,
+        errors="replace",
+        **popen_kwargs,
+    )
+
+    def _pump(stream: Any, handler: Callable[[str], None]) -> None:
+        try:
+            for line in stream:
+                try:
+                    handler(line)
+                except Exception:  # noqa: BLE001 - a bad handler must not stall the drain
+                    logging.getLogger("stratusscan.utils").exception("child output handler failed")
+        except (OSError, ValueError):
+            pass  # pipe closed under us after a kill
+
+    readers: list = []
+    if capture_out and proc.stdout is not None:
+        readers.append((proc.stdout, threading.Thread(
+            target=_pump, args=(proc.stdout, stdout_handler), daemon=True)))
+    if capture_err and proc.stderr is not None:
+        readers.append((proc.stderr, threading.Thread(
+            target=_pump, args=(proc.stderr, stderr_handler), daemon=True)))
+    for _, t in readers:
+        t.start()
+
+    timed_out = False
+    try:
+        try:
+            proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            if new_session:
+                _kill_process_tree(proc)
+            else:
+                proc.kill()
+            proc.wait()
+        except BaseException:
+            if new_session:
+                _kill_process_tree(proc)
+            else:
+                # The child got the same SIGINT; give it a moment to exit itself.
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+            proc.wait()
+            raise
+    finally:
+        # A grandchild that outlived the child can keep a pipe open; bound the
+        # drain, then kill the group and close the pipes ourselves.
+        for _, t in readers:
+            t.join(timeout=5)
+        if any(t.is_alive() for _, t in readers):
+            if new_session:
+                _kill_process_tree(proc)
+            for stream, t in readers:
+                with contextlib.suppress(OSError):
+                    stream.close()
+                t.join(timeout=2)
+
+    return ChildResult(
+        returncode=CHILD_TIMEOUT_RETURNCODE if timed_out else proc.returncode,
+        timed_out=timed_out,
+        duration_seconds=time.monotonic() - started,
+    )
+
+
 def run_subprocess_with_progress(
     cmd: list,
     env: dict,
     timeout: int,
     start_time: float,
-) -> "subprocess.Popen":
+) -> ChildResult:
     """
     Run a child script, relaying its stdout+stderr to the terminal and showing
     a spinner when no output has been received for more than one second.
 
-    Replaces bare subprocess.run(capture_output=False) in the all-in-one
-    orchestrators (compute / storage / network / database) so the user sees
-    activity feedback during long AWS API calls instead of silence.
+    Used by the all-in-one orchestrators so the user sees activity feedback
+    during long AWS API calls instead of silence. The deadline and process-tree
+    kill come from ``run_child_process`` (#331).
 
     Args:
-        cmd:        Command list passed to Popen (e.g. [sys.executable, path]).
+        cmd:        Command list (e.g. [sys.executable, path]).
         env:        Environment dict for the child process.
-        timeout:    Seconds before the child is force-killed.
+        timeout:    Seconds before the child tree is force-killed.
         start_time: time.time() value from when the script slot started,
                     used for the elapsed-time display.
 
     Returns:
-        The completed Popen object; caller checks .returncode.
+        ChildResult; callers check ``.returncode`` / ``.timed_out``.
 
     Raises:
-        subprocess.TimeoutExpired: re-raised after killing the child.
+        subprocess.TimeoutExpired: after the child tree has been killed.
     """
     SPINNER = "|/-\\"
     SPINNER_INTERVAL = 0.25   # seconds between spinner frames
@@ -2685,37 +2858,28 @@ def run_subprocess_with_progress(
                 spinner_showing[0] = True
             stop_event.wait(SPINNER_INTERVAL)
 
-    proc = subprocess.Popen(
-        cmd,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        env=env,
-        bufsize=1,
-    )
+    def _relay(line: str) -> None:
+        if spinner_showing[0]:
+            print(CLEAR, end="", flush=True)
+            spinner_showing[0] = False
+        print(line, end="", flush=True)
+        last_output_at[0] = time.time()
 
     spinner_thread = threading.Thread(target=_spin, daemon=True)
     spinner_thread.start()
-
     try:
-        for line in proc.stdout:
-            if spinner_showing[0]:
-                print(CLEAR, end="", flush=True)
-                spinner_showing[0] = False
-            print(line, end="", flush=True)
-            last_output_at[0] = time.time()
-        proc.wait(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        proc.kill()
-        proc.wait()
-        raise
+        result = run_child_process(
+            cmd, env=env, timeout=timeout, stdout_handler=_relay, merge_stderr=True
+        )
     finally:
         stop_event.set()
         spinner_thread.join(timeout=1)
         if spinner_showing[0]:
             print(CLEAR, end="", flush=True)
 
-    return proc
+    if result.timed_out:
+        raise subprocess.TimeoutExpired(cmd, timeout)
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -3593,13 +3757,13 @@ def load_config() -> tuple[dict[str, str], dict[str, Any]]:
 
             if "account_mappings" in CONFIG_DATA:
                 ACCOUNT_MAPPINGS = CONFIG_DATA["account_mappings"]
-                logging.getLogger(__name__).debug(
+                logging.getLogger("stratusscan.utils").debug(
                     "Loaded %d account mappings from config.json", len(ACCOUNT_MAPPINGS)
                 )
 
-            logging.getLogger(__name__).debug("Configuration loaded successfully")
+            logging.getLogger("stratusscan.utils").debug("Configuration loaded successfully")
         else:
-            logging.getLogger(__name__).warning(
+            logging.getLogger("stratusscan.utils").warning(
                 "config.json not found. Using default AWS configuration."
             )
 
@@ -3645,15 +3809,15 @@ def load_config() -> tuple[dict[str, str], dict[str, Any]]:
                     f"Created default config.json at {config_file}. "
                     "Please run 'python configure.py' to set your account mappings and preferences."
                 )
-                logging.getLogger(__name__).info("[StratusScan] %s", msg)
+                logging.getLogger("stratusscan.utils").info("[StratusScan] %s", msg)
 
                 CONFIG_DATA = default_config
                 ACCOUNT_MAPPINGS = {}
             except Exception as e:
-                logging.getLogger(__name__).error("Failed to create default config.json: %s", e)
+                logging.getLogger("stratusscan.utils").error("Failed to create default config.json: %s", e)
 
     except Exception as e:
-        logging.getLogger(__name__).error("Error loading configuration: %s", e)
+        logging.getLogger("stratusscan.utils").error("Error loading configuration: %s", e)
 
     return ACCOUNT_MAPPINGS, CONFIG_DATA
 
@@ -3703,7 +3867,7 @@ def config_value(key: str, default: Any = None, section: Optional[str] = None) -
             if key in cfg:
                 return cfg[key]
     except Exception as e:
-        logging.getLogger(__name__).warning("Error reading config value '%s': %s", key, e)
+        logging.getLogger("stratusscan.utils").warning("Error reading config value '%s': %s", key, e)
 
     return default
 
@@ -3746,7 +3910,7 @@ def add_account_mapping(account_id: str, account_name: str) -> bool:
         bool: True if successful, False otherwise
     """
     if not is_valid_aws_account_id(account_id):
-        logging.getLogger(__name__).error("Invalid AWS account ID: %s", account_id)
+        logging.getLogger("stratusscan.utils").error("Invalid AWS account ID: %s", account_id)
         return False
 
     try:
@@ -3776,16 +3940,16 @@ def add_account_mapping(account_id: str, account_name: str) -> bool:
                 # Update in-memory cache only after successful file write
                 ACCOUNT_MAPPINGS[account_id] = account_name
 
-                logging.getLogger(__name__).info(
+                logging.getLogger("stratusscan.utils").info(
                     "Added account mapping: %s → %s", account_id, account_name
                 )
                 return True
             else:
-                logging.getLogger(__name__).error("config.json not found")
+                logging.getLogger("stratusscan.utils").error("config.json not found")
                 return False
 
     except Exception as e:
-        logging.getLogger(__name__).error("Failed to add account mapping: %s", e)
+        logging.getLogger("stratusscan.utils").error("Failed to add account mapping: %s", e)
         return False
 
 
@@ -3856,7 +4020,7 @@ def add_cross_account_role(account_id: str, role_arn: str) -> bool:
     Returns:
         bool: True on success, False on validation failure or I/O error.
     """
-    log = logging.getLogger(__name__)
+    log = logging.getLogger("stratusscan.utils")
 
     if not is_valid_aws_account_id(account_id):
         log.error("Invalid AWS account ID: %s", _scrub_log(account_id))
@@ -3917,7 +4081,7 @@ def remove_cross_account_role(account_id: str) -> bool:
     Returns:
         bool: True on success, False if not found or on I/O error.
     """
-    log = logging.getLogger(__name__)
+    log = logging.getLogger("stratusscan.utils")
 
     if not is_valid_aws_account_id(account_id):
         log.error("Invalid AWS account ID: %s", _scrub_log(account_id))
@@ -4051,7 +4215,7 @@ def _resolve_policy_denials(
             (r, f"denied by SCP (no region could be scanned): {m}") for r, m in denied
         ]
     names = sorted({r for r, _ in denied})
-    logging.getLogger(__name__).warning(
+    logging.getLogger("stratusscan.utils").warning(
         "Skipped %d region(s) denied by service control policy: %s", len(names), ", ".join(names)
     )
     _record_run_manifest("", 0, "policy_denied", None, denied_regions=names)
@@ -4128,7 +4292,7 @@ def scan_regions_concurrent(
         fallback_on_error = concurrent_config.get("fallback_on_error", True)
 
     if not concurrent_config.get("enabled", True):
-        logging.getLogger(__name__).info(
+        logging.getLogger("stratusscan.utils").info(
             "Concurrent scanning disabled in config, using sequential scanning"
         )
         return _scan_regions_sequential(
@@ -4136,7 +4300,7 @@ def scan_regions_concurrent(
         )
 
     try:
-        logging.getLogger(__name__).info(
+        logging.getLogger("stratusscan.utils").info(
             "Scanning %d region(s) concurrently (max_workers=%d)", len(regions), max_workers
         )
 
@@ -4148,7 +4312,7 @@ def scan_regions_concurrent(
         error_count = 0
 
         if show_progress:
-            logging.getLogger(__name__).info("Scanning %d region(s) concurrently...", total)
+            logging.getLogger("stratusscan.utils").info("Scanning %d region(s) concurrently...", total)
 
         with ThreadPoolExecutor(max_workers=max_workers) as executor:
             future_to_region = {
@@ -4163,7 +4327,7 @@ def scan_regions_concurrent(
                     completed += 1
 
                     if show_progress:
-                        logging.getLogger(__name__).info(
+                        logging.getLogger("stratusscan.utils").info(
                             "[%d/%d] %s done", completed, total, region
                         )
 
@@ -4175,10 +4339,10 @@ def scan_regions_concurrent(
                         continue
                     error_count += 1
                     failed.append((region, str(e)))
-                    logging.getLogger(__name__).error("Error scanning region %s: %s", region, e)
+                    logging.getLogger("stratusscan.utils").error("Error scanning region %s: %s", region, e)
 
                     if fallback_on_error and error_count >= max(2, total // 2):
-                        logging.getLogger(__name__).warning(
+                        logging.getLogger("stratusscan.utils").warning(
                             "Multiple concurrent scanning errors detected (%d errors)", error_count
                         )
                         raise ConcurrentScanningError(
@@ -4192,13 +4356,13 @@ def scan_regions_concurrent(
 
     except ConcurrentScanningError:
         if fallback_on_error:
-            logging.getLogger(__name__).warning(
+            logging.getLogger("stratusscan.utils").warning(
                 "Falling back to sequential scanning due to concurrent errors"
             )
-            logging.getLogger(__name__).warning(
+            logging.getLogger("stratusscan.utils").warning(
                 "This may indicate API rate limiting or network issues"
             )
-            logging.getLogger(__name__).warning(
+            logging.getLogger("stratusscan.utils").warning(
                 "To disable concurrent scanning, run: python advanced_settings.py"
             )
             # The sequential retry re-runs every region, so its (results, failed)
@@ -4211,10 +4375,10 @@ def scan_regions_concurrent(
 
     except Exception as e:
         if fallback_on_error:
-            logging.getLogger(__name__).error(
+            logging.getLogger("stratusscan.utils").error(
                 "Unexpected error in concurrent scanning, falling back to sequential: %s", e
             )
-            logging.getLogger(__name__).warning(
+            logging.getLogger("stratusscan.utils").warning(
                 "To disable concurrent scanning, run: python advanced_settings.py"
             )
             return _scan_regions_sequential(
@@ -4246,7 +4410,7 @@ def _scan_regions_sequential(
     Returns:
         list, or ``(results, failed_regions)`` when ``collect_failures`` is True.
     """
-    logging.getLogger(__name__).info("Scanning %d region(s) sequentially", len(regions))
+    logging.getLogger("stratusscan.utils").info("Scanning %d region(s) sequentially", len(regions))
 
     results = []
     failed: list[tuple[str, str]] = []
@@ -4256,7 +4420,7 @@ def _scan_regions_sequential(
     for i, region in enumerate(regions, 1):
         try:
             if show_progress:
-                logging.getLogger(__name__).info("[%d/%d] Scanning %s...", i, total, region)
+                logging.getLogger("stratusscan.utils").info("[%d/%d] Scanning %s...", i, total, region)
 
             result = scan_function(region)
             results.append(result)
@@ -4266,7 +4430,7 @@ def _scan_regions_sequential(
                 denied.append((region, str(e)))
                 continue
             failed.append((region, str(e)))
-            logging.getLogger(__name__).error("Error scanning region %s: %s", region, e)
+            logging.getLogger("stratusscan.utils").error("Error scanning region %s: %s", region, e)
 
     failed = _resolve_policy_denials(results, failed, denied)
     return (results, failed) if collect_failures else results
@@ -4850,18 +5014,18 @@ def paginate_with_progress(
     show_pagination = progress_config.get("show_pagination_progress", False)
 
     paginator = client.get_paginator(operation)
-    logging.getLogger(__name__).debug("Streaming %s pages...", operation_label)
+    logging.getLogger("stratusscan.utils").debug("Streaming %s pages...", operation_label)
 
     page_num = 0
     for page in paginator.paginate(**kwargs):
         page_num += 1
         if show_pagination:
-            logging.getLogger(__name__).debug(
+            logging.getLogger("stratusscan.utils").debug(
                 "Processing page %d of %s", page_num, operation_label
             )
         yield page
 
-    logging.getLogger(__name__).info("Processed %d page(s) of %s", page_num, operation_label)
+    logging.getLogger("stratusscan.utils").info("Processed %d page(s) of %s", page_num, operation_label)
 
 
 def build_dataframe_in_batches(
@@ -4898,11 +5062,11 @@ def build_dataframe_in_batches(
     for i in range(0, len(data), batch_size):
         batch = data[i : i + batch_size]
         batches.append(pd.DataFrame(batch))
-        logging.getLogger(__name__).debug(
+        logging.getLogger("stratusscan.utils").debug(
             "Created batch %d (%d rows)", i // batch_size + 1, len(batch)
         )
 
-    logging.getLogger(__name__).debug("Concatenating %d batches...", len(batches))
+    logging.getLogger("stratusscan.utils").debug("Concatenating %d batches...", len(batches))
     return pd.concat(batches, ignore_index=True)
 
 
@@ -5061,8 +5225,8 @@ def validate_aws_region(region: str) -> bool:
         return True
 
     if not is_aws_region(region):
-        logging.getLogger(__name__).error("Invalid AWS region: %s", region)
-        logging.getLogger(__name__).error(
+        logging.getLogger("stratusscan.utils").error("Invalid AWS region: %s", region)
+        logging.getLogger("stratusscan.utils").error(
             "Valid AWS regions include: us-east-1, us-west-1, us-west-2, eu-west-1, ap-southeast-1"
         )
         return False
@@ -5116,7 +5280,7 @@ def detect_partition(region_name: Optional[str] = None) -> str:
 
         return "aws"
     except Exception as e:
-        logging.getLogger(__name__).warning(
+        logging.getLogger("stratusscan.utils").warning(
             "Could not detect partition: %s, assuming commercial AWS", e
         )
         return "aws"
@@ -5149,7 +5313,7 @@ def _assume_role_cached(
         ValueError: If the role ARN partition mismatches the detected partition.
         botocore.exceptions.ClientError: On STS API errors (after retries).
     """
-    log = logging.getLogger(__name__)
+    log = logging.getLogger("stratusscan.utils")
     # Profile is part of the key: the same role assumed from two caller
     # profiles must not share cached credentials.
     profile = profile_name or (_SCRIPT_ARGS.profile if _SCRIPT_ARGS else None)
@@ -5273,7 +5437,7 @@ def get_aws_session(
         env_role = os.environ.get("STRATUSSCAN_ROLE_ARN", "").strip()
         if env_role:
             role_arn = env_role
-            logging.getLogger(__name__).debug(
+            logging.getLogger("stratusscan.utils").debug(
                 "STRATUSSCAN_ROLE_ARN env var active: %s", role_arn
             )
 
@@ -5403,9 +5567,21 @@ def is_service_available_in_partition(service: str, partition: str = "aws") -> b
         service: AWS service name (e.g., 'ec2', 'iam', 's3')
         partition: AWS partition ('aws' or 'aws-us-gov')
 
+    Also returns False when config.json disables the service
+    (``enabled_services.<service>.enabled = false``), so exporters that gate on
+    this call skip it (#331).
+
     Returns:
         bool: True if service is available in partition, False otherwise
     """
+    if not is_service_enabled(service):
+        logging.getLogger("stratusscan.utils").warning(
+            "Service %s is disabled in config.json (%s); skipping",
+            service,
+            get_service_disability_reason(service),
+        )
+        return False
+
     govcloud_unavailable = {
         "ce",
         "globalaccelerator",
@@ -5438,21 +5614,60 @@ def is_service_available_in_partition(service: str, partition: str = "aws") -> b
 
     if partition == "aws-us-gov":
         if service.lower() in govcloud_unavailable:
-            logging.getLogger(__name__).debug(
+            logging.getLogger("stratusscan.utils").debug(
                 "Service %s is not available in AWS GovCloud", service
             )
             return False
         if service.lower() in govcloud_limited:
-            logging.getLogger(__name__).debug(
+            logging.getLogger("stratusscan.utils").debug(
                 "Service %s has limited functionality in AWS GovCloud", service
             )
 
     return True
 
 
+#: Config-key spellings that differ from the service name exporters pass to
+#: ``is_service_available_in_partition`` (compared after normalization).
+_SERVICE_KEY_ALIASES = {"costexplorer": "ce"}
+
+
+def _normalize_service_key(name: str) -> str:
+    key = str(name).lower().replace("_", "").replace("-", "").replace(" ", "")
+    return _SERVICE_KEY_ALIASES.get(key, key)
+
+
+def _service_config_entry(service_name: str) -> Optional[dict]:
+    """Return the config entry for a service, or None.
+
+    ``enabled_services`` is the documented key (config-template.json, README).
+    ``disabled_services`` is read for backward compatibility with configs
+    written for the earlier, undocumented key; a service listed there is
+    disabled unless its entry says ``"enabled": true``.
+    """
+    _, cfg = get_config()
+    wanted = _normalize_service_key(service_name)
+    for section, default_enabled in (("enabled_services", True), ("disabled_services", False)):
+        entries = cfg.get(section)
+        if not isinstance(entries, dict):
+            continue
+        for key, entry in entries.items():
+            if _normalize_service_key(key) != wanted:
+                continue
+            entry = entry if isinstance(entry, dict) else {}
+            return {
+                "enabled": bool(entry.get("enabled", default_enabled)),
+                "reason": entry.get("reason") or entry.get("note") or "Disabled in config.json",
+            }
+    return None
+
+
 def is_service_enabled(service_name: str) -> bool:
     """
-    Check if a service is enabled in the current AWS environment.
+    Check if a service is enabled in config.json.
+
+    Reads ``enabled_services`` (documented) and, for backward compatibility,
+    ``disabled_services``. A service with no entry is enabled. Key matching
+    ignores case, ``_`` and ``-`` (``trusted_advisor`` matches ``trustedadvisor``).
 
     Args:
         service_name: Name of the AWS service
@@ -5460,18 +5675,13 @@ def is_service_enabled(service_name: str) -> bool:
     Returns:
         bool: True if enabled, False if disabled
     """
-    _, cfg = get_config()
-    if "disabled_services" in cfg:
-        disabled_services = cfg["disabled_services"]
-        if service_name in disabled_services:
-            return disabled_services[service_name].get("enabled", False)
-
-    return True
+    entry = _service_config_entry(service_name)
+    return True if entry is None else entry["enabled"]
 
 
 def get_service_disability_reason(service_name: str) -> Optional[str]:
     """
-    Get the reason why a service is disabled.
+    Get the reason why a service is disabled in config.json.
 
     Args:
         service_name: Name of the AWS service
@@ -5479,13 +5689,10 @@ def get_service_disability_reason(service_name: str) -> Optional[str]:
     Returns:
         str: Reason for disability or None if service is enabled
     """
-    _, cfg = get_config()
-    if "disabled_services" in cfg:
-        disabled_services = cfg["disabled_services"]
-        if service_name in disabled_services:
-            return disabled_services[service_name].get("reason", "Not available")
-
-    return None
+    entry = _service_config_entry(service_name)
+    if entry is None or entry["enabled"]:
+        return None
+    return entry["reason"]
 
 
 # ---------------------------------------------------------------------------
@@ -5518,14 +5725,14 @@ def get_partition_regions(partition: str = "aws", all_regions: bool = False) -> 
                 ]
                 return sorted(regions)
             except Exception as e:
-                logging.getLogger(__name__).warning(
+                logging.getLogger("stratusscan.utils").warning(
                     "Could not query all regions from EC2, using default list: %s", e
                 )
                 return _DEFAULT_REGIONS
         else:
             return _DEFAULT_REGIONS
     else:
-        logging.getLogger(__name__).error(
+        logging.getLogger("stratusscan.utils").error(
             "Unknown partition '%s' — cannot determine valid regions; returning commercial defaults",
             partition,
         )
@@ -5636,7 +5843,7 @@ def check_aws_region_access(region: str) -> bool:
         ec2.describe_regions(RegionNames=[region])
         return True
     except Exception as e:
-        logging.getLogger(__name__).warning("Cannot access region %s: %s", region, e)
+        logging.getLogger("stratusscan.utils").warning("Cannot access region %s: %s", region, e)
         return False
 
 
@@ -5657,7 +5864,7 @@ def get_available_aws_regions() -> list[str]:
         if check_aws_region_access(region):
             available_regions.append(region)
         else:
-            logging.getLogger(__name__).warning("AWS region %s is not accessible", region)
+            logging.getLogger("stratusscan.utils").warning("AWS region %s is not accessible", region)
 
     return available_regions
 
@@ -5713,7 +5920,7 @@ def get_cached_account_info() -> tuple[str, str, str]:
             partition = detect_partition()
 
             _account_info_cache = (account_id, account_name, partition)
-            logging.getLogger(__name__).debug(
+            logging.getLogger("stratusscan.utils").debug(
                 "Cached account info: %s (%s) in partition %s",
                 account_name,
                 account_id,
@@ -5722,8 +5929,8 @@ def get_cached_account_info() -> tuple[str, str, str]:
             return _account_info_cache
 
         except Exception as e:
-            logging.getLogger(__name__).error("Failed to get account information: %s", e)
-            logging.getLogger(__name__).warning("Using default account values")
+            logging.getLogger("stratusscan.utils").error("Failed to get account information: %s", e)
+            logging.getLogger("stratusscan.utils").warning("Using default account values")
             return "UNKNOWN", "UNKNOWN-ACCOUNT", "aws"
 
 
@@ -5762,15 +5969,15 @@ def _load_pricing_json(filename: str, default: dict[str, float]) -> dict[str, fl
         rates = data.get("rates", {})
         if rates:
             return {k: float(v) for k, v in rates.items()}
-        logging.getLogger(__name__).warning(
+        logging.getLogger("stratusscan.utils").warning(
             "Pricing JSON %s has no 'rates' key — using built-in defaults", filename
         )
     except FileNotFoundError:
-        logging.getLogger(__name__).warning(
+        logging.getLogger("stratusscan.utils").warning(
             "Pricing JSON not found: %s — using built-in defaults", json_path
         )
     except Exception as exc:  # noqa: BLE001
-        logging.getLogger(__name__).warning(
+        logging.getLogger("stratusscan.utils").warning(
             "Error reading pricing JSON %s: %s — using built-in defaults", filename, exc
         )
     return default
@@ -5803,7 +6010,7 @@ def _pricing_settings() -> dict[str, Any]:
         if isinstance(configured, dict):
             defaults.update({k: v for k, v in configured.items() if k in defaults})
     except Exception as exc:  # noqa: BLE001 - settings must never block an export
-        logging.getLogger(__name__).warning(
+        logging.getLogger("stratusscan.utils").warning(
             "Could not read pricing advanced settings (%s) - using defaults", exc
         )
 
@@ -5874,7 +6081,7 @@ def cost_explorer_utilization_settings() -> dict[str, Any]:
                 except (TypeError, ValueError):
                     pass
     except Exception as exc:  # noqa: BLE001 - settings must never block an export
-        logging.getLogger(__name__).warning(
+        logging.getLogger("stratusscan.utils").warning(
             "Could not read cost_explorer advanced settings (%s) - using defaults", exc
         )
 
@@ -6011,7 +6218,7 @@ def get_pricing_data(offer_code: str) -> tuple[dict[str, Any], dict[str, Any]]:
             max_seconds=float(settings["max_seconds"]),
         )
     except Exception as exc:  # noqa: BLE001 - pricing must never sink an export
-        logging.getLogger(__name__).warning(
+        logging.getLogger("stratusscan.utils").warning(
             "Pricing lookup for %s failed entirely: %s", offer_code, exc
         )
         return {}, {
@@ -6076,12 +6283,12 @@ def load_instance_type_specs() -> dict[str, dict[str, Any]]:
                     "architecture": record.get("architecture"),
                 }
         except FileNotFoundError:
-            logging.getLogger(__name__).warning(
+            logging.getLogger("stratusscan.utils").warning(
                 "Instance spec reference not found: %s — falling back to describe_instance_types",
                 json_path,
             )
         except Exception as exc:  # noqa: BLE001
-            logging.getLogger(__name__).warning(
+            logging.getLogger("stratusscan.utils").warning(
                 "Error reading instance spec reference %s: %s — falling back to "
                 "describe_instance_types",
                 json_path,
@@ -6201,7 +6408,7 @@ def estimate_s3_monthly_cost(
         "note": "Approximate estimate - does not include data transfer costs",
     }
 
-    logging.getLogger(__name__).debug(
+    logging.getLogger("stratusscan.utils").debug(
         "S3 cost estimate for %.1fGB (%s): $%.2f/month",
         total_size_gb,
         storage_class,
@@ -6261,7 +6468,7 @@ def calculate_nat_gateway_monthly_cost(
         ),
     }
 
-    logging.getLogger(__name__).debug(
+    logging.getLogger("stratusscan.utils").debug(
         "NAT Gateway cost: $%.2f/month (%dh, %.1fGB)",
         result["total"],
         hours_per_month,

@@ -24,14 +24,15 @@ def _run_guard(script_path):
     """
     Drive execute_script() far enough to exercise only the containment guard.
 
-    subprocess.run is mocked to a benign success so a target that PASSES the
+    utils.run_child_process is mocked to a benign success so a target that PASSES the
     guard returns True without actually spawning anything; a target that FAILS
     the guard returns False before subprocess is ever reached.
     """
     class _Result:
         returncode = 0
+        timed_out = False
 
-    with patch("stratusscan.subprocess.run", return_value=_Result()) as mock_run, \
+    with patch("stratusscan.utils.run_child_process", return_value=_Result()) as mock_run, \
          patch("stratusscan.clear_screen"):
         result = stratusscan.execute_script(script_path)
     return result, mock_run

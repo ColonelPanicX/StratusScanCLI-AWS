@@ -37,7 +37,6 @@ import contextlib
 import datetime
 import logging
 import os
-import subprocess
 import sys
 import time
 import zipfile
@@ -326,11 +325,21 @@ def execute_script(script_path):
         print(f"Executing: {script_path.name}")
         print("─" * 70)
 
-        # Execute the script as a subprocess (validated path only)
-        result = subprocess.run([sys.executable, str(resolved_path)],
-                              check=True,
-                              timeout=1800)  # 30-minute timeout, consistent with smart_scan/executor.py
+        # Execute the script as a subprocess (validated path only). The helper
+        # enforces a real deadline and kills the child's whole process tree (#331).
+        result = utils.run_child_process(
+            [sys.executable, str(resolved_path)], new_session=False
+        )
 
+        if result.timed_out:
+            print(f"\nScript timed out after {utils.CHILD_TIMEOUT_SECONDS // 60} minutes and was stopped.")
+            utils.log_error(f"Script timed out: {script_name}")
+            return False
+        # Exit codes 10/11 are the exporters' back / main-menu navigation signals.
+        if result.returncode == 10:
+            raise BackSignal
+        if result.returncode == 11:
+            raise ExitToMainSignal
         if result.returncode == 0:
             print("\nScript execution completed successfully.")
             utils.log_success(f"Script executed successfully: {script_name}")
@@ -340,14 +349,8 @@ def execute_script(script_path):
             utils.log_error(f"Script execution failed: {script_name} (return code: {result.returncode})")
             return False
 
-    except subprocess.CalledProcessError as e:
-        if e.returncode == 10:
-            raise BackSignal from None
-        if e.returncode == 11:
-            raise ExitToMainSignal from None
-        print(f"Error executing script: {e}")
-        utils.log_error(f"Script execution error: {script_name}", e)
-        return False
+    except (BackSignal, ExitToMainSignal):
+        raise
     except Exception as e:
         print(f"Unexpected error during script execution: {e}")
         utils.log_error(f"Unexpected error executing script: {script_name}", e)
@@ -939,18 +942,10 @@ def run_org_scan() -> None:
         exit_code: int = 0
         start_time = time.monotonic()
         try:
-            result = subprocess.run(
-                [sys.executable, str(script_file)],
-                env=child_env,
-                timeout=1800,
-            )
+            result = utils.run_child_process([sys.executable, str(script_file)], env=child_env)
             exit_code = result.returncode
-        except subprocess.CalledProcessError as exc:
-            utils.log_error(f"Org scan: account {acct_id} exporter failed", exc)
-            exit_code = exc.returncode if exc.returncode is not None else 1
-        except subprocess.TimeoutExpired:
-            utils.log_error(f"Org scan: account {acct_id} exporter timed out (30 min)")
-            exit_code = -1
+            if result.timed_out:
+                utils.log_error(f"Org scan: account {acct_id} exporter timed out (30 min)")
         except Exception as exc:  # noqa: BLE001
             utils.log_error(f"Org scan: account {acct_id} unexpected error", exc)
             exit_code = -1
@@ -1087,11 +1082,10 @@ def _resume_org_scan_from_session(session: dict) -> None:
         start_t = time.monotonic()
         exit_code = 0
         try:
-            proc = subprocess.run([sys.executable, str(script_file)], env=child_env, timeout=1800)
+            proc = utils.run_child_process([sys.executable, str(script_file)], env=child_env)
             exit_code = proc.returncode
-        except subprocess.TimeoutExpired:
-            utils.log_error(f"Resume org-scan: {acct_id} timed out")
-            exit_code = -1
+            if proc.timed_out:
+                utils.log_error(f"Resume org-scan: {acct_id} timed out")
         except Exception as exc:  # noqa: BLE001
             utils.log_error(f"Resume org-scan: {acct_id} error", exc)
             exit_code = -1
@@ -1160,7 +1154,9 @@ def _startup_interrupted_check() -> None:
         smart_scan_path = Path(__file__).parent / "smart_scan.py"
         child_env = os.environ.copy()
         child_env["STRATUSSCAN_RESUME_SESSION_PATH"] = session_path
-        subprocess.run([sys.executable, str(smart_scan_path)], env=child_env)
+        utils.run_child_process(
+            [sys.executable, str(smart_scan_path)], env=child_env, timeout=None, new_session=False
+        )
         input("\n  Press Enter to return to menu...")
     else:
         print(f"\n  ❌ Unknown scan type '{scan_type}' — use Scan History to view details.")
@@ -1344,11 +1340,11 @@ def _run_exporters_for_account(exporters, account_id, account_name, regions, rol
         return_code = 0
         error_message = None
         try:
-            proc = subprocess.run([sys.executable, str(script_path)], env=child_env, timeout=1800)
+            proc = utils.run_child_process([sys.executable, str(script_path)], env=child_env)
             return_code = proc.returncode
-        except subprocess.TimeoutExpired:
-            return_code, error_message = -1, "timed out (30 min)"
-            utils.log_error(f"Audit: {name} timed out (account {account_id})")
+            if proc.timed_out:
+                error_message = "timed out (30 min)"
+                utils.log_error(f"Audit: {name} timed out (account {account_id})")
         except Exception as exc:  # noqa: BLE001
             return_code, error_message = -1, str(exc)
             utils.log_error(f"Audit: {name} error (account {account_id})", exc)

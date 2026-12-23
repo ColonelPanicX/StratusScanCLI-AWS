@@ -175,7 +175,7 @@ def run_script(
         result = utils.run_subprocess_with_progress(
             [sys.executable, str(script_path)],
             env=env,
-            timeout=1800,
+            timeout=utils.CHILD_TIMEOUT_SECONDS,
             start_time=start,
         )
         duration = time.time() - start

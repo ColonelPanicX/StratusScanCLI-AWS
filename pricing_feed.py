@@ -58,7 +58,7 @@ from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
-_LOG = logging.getLogger(__name__)
+_LOG = logging.getLogger("stratusscan.pricing_feed")
 
 FEED_BASE = "https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws"
 

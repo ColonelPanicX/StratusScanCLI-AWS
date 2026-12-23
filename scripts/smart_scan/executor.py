@@ -23,6 +23,9 @@ except ImportError:
     sys.path.append(str(Path(__file__).parent.parent))
     import utils
 
+#: Per-exporter wall-clock deadline in seconds (#331).
+SCRIPT_TIMEOUT_SECONDS: float = utils.CHILD_TIMEOUT_SECONDS
+
 
 @dataclass
 class ExecutionResult:
@@ -158,24 +161,14 @@ class ScriptExecutor:
         stdout_lines: list[str] = []
         stderr_lines: list[str] = []
 
-        def _drain(stream, lines: list[str], show: bool = False) -> None:
-            """Drain a stream into lines, optionally printing each line."""
-            for line in stream:
-                line = line.rstrip("\n")
-                lines.append(line)
-                if show and line.strip():
-                    print(f"  {line}")
+        def _collect(line: str, lines: list[str], show: bool = False) -> None:
+            """Record one output line, optionally printing it."""
+            line = line.rstrip("\n")
+            lines.append(line)
+            if show and line.strip():
+                print(f"  {line}")
 
         try:
-            proc = subprocess.Popen(
-                [self.python_executable, str(script_path)],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                stdin=subprocess.DEVNULL,
-                text=True,
-                env=env,
-            )
-
             # When not streaming output, run a background heartbeat so the user
             # knows a slow script is still working (fires every 10s).
             _hb_stop = threading.Event()
@@ -194,36 +187,31 @@ class ScriptExecutor:
                 _hb_thread = threading.Thread(target=_heartbeat, daemon=True)
                 _hb_thread.start()
 
-            t_out = threading.Thread(
-                target=_drain,
-                args=(proc.stdout, stdout_lines, self.show_output),
-            )
-            t_err = threading.Thread(
-                target=_drain,
-                args=(proc.stderr, stderr_lines, False),
-            )
-            t_out.start()
-            t_err.start()
+            def _on_stdout(line: str) -> None:
+                _collect(line, stdout_lines, self.show_output)
 
-            # Join with a 30-minute total timeout
-            t_out.join(timeout=1800)
-            t_err.join(timeout=1800)
+            def _on_stderr(line: str) -> None:
+                _collect(line, stderr_lines, False)
 
-            timed_out = t_out.is_alive() or t_err.is_alive()
-            if timed_out:
-                proc.kill()
-
+            # The helper enforces a real wall-clock deadline (independent of the
+            # output pipes) and kills the child's whole process tree (#331).
             try:
-                return_code = proc.wait(timeout=60)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                return_code = -1
-                timed_out = True
+                child = utils.run_child_process(
+                    [self.python_executable, str(script_path)],
+                    env=env,
+                    timeout=SCRIPT_TIMEOUT_SECONDS,
+                    stdout_handler=_on_stdout,
+                    stderr_handler=_on_stderr,
+                    stdin=subprocess.DEVNULL,
+                )
+            finally:
+                # Stop the per-script heartbeat before logging the result
+                if _hb_thread is not None:
+                    _hb_stop.set()
+                    _hb_thread.join()
 
-            # Stop the per-script heartbeat before logging the result
-            if _hb_thread is not None:
-                _hb_stop.set()
-                _hb_thread.join()
+            timed_out = child.timed_out
+            return_code = child.returncode
 
             end_time = datetime.now()
             duration = (end_time - start_time).total_seconds()
@@ -238,7 +226,7 @@ class ScriptExecutor:
             ]
 
             if timed_out:
-                utils.log_error(f"✗ {script_name} timed out after 30 minutes", None)
+                utils.log_error(f"✗ {script_name} timed out after {SCRIPT_TIMEOUT_SECONDS // 60} minutes", None)
                 return ExecutionResult(
                     script=script_name,
                     success=False,
@@ -246,7 +234,7 @@ class ScriptExecutor:
                     end_time=end_time,
                     duration_seconds=duration,
                     return_code=-1,
-                    error_message="Execution timed out (30 minutes)",
+                    error_message=f"Execution timed out ({SCRIPT_TIMEOUT_SECONDS // 60} minutes)",
                     output_files=output_files,
                 )
 

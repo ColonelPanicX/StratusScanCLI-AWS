@@ -8,7 +8,7 @@ StratusScan export scripts. Includes service aliases and categorization.
 import logging
 from pathlib import Path
 
-logger = logging.getLogger(__name__)
+logger = logging.getLogger("stratusscan.smart_scan.mapping")
 
 # Special category: Always recommended for security/compliance audits
 ALWAYS_RUN_SCRIPTS = [
