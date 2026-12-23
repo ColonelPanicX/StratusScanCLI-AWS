@@ -141,7 +141,7 @@ class TestSilentCollectionFailureRegression:
                 return _Paginator()
 
         class _EmptyInstancesClient(_PagedFake):
-            def list_instances(self):
+            def list_instances(self, **kwargs):
                 return {"Instances": []}
 
         monkeypatch.setattr(
@@ -170,5 +170,7 @@ class TestSilentCollectionFailureRegression:
 
         monkeypatch.setattr(iam_identity_center_export.utils, "get_boto3_client", boom)
 
-        with pytest.raises(botocore.exceptions.ClientError):
+        # The lookup failed in every probed Region: a stated failure that names
+        # the cause, never (None, None) / "not enabled" (#334).
+        with pytest.raises(RuntimeError, match="AccessDeniedException"):
             get_identity_center_instance()

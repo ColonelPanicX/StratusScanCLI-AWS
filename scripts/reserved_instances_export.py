@@ -677,7 +677,7 @@ def collect_ri_cost_explorer(
     # Cost Explorer's API endpoint is ce.us-east-1.amazonaws.com (Cost
     # Management user guide, ce-api.html).
     try:
-        ce_client = utils.get_boto3_client('ce', region_name='us-east-1')
+        ce_client = utils.get_boto3_client('ce', region_name=utils.get_global_endpoint_region('ce'))
     except Exception as exc:  # noqa: BLE001 - stated on the sheet, never raised
         detail = f"Could not create Cost Explorer client: {exc}"
         result['failed_scopes'].append(('cost-explorer', detail))

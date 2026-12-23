@@ -172,7 +172,7 @@ def get_service_spend(
             "Cost Explorer is not available in this partition (GovCloud)."
         )
 
-    region = utils.get_partition_default_region(partition)
+    region = utils.get_global_endpoint_region("ce", partition)
     client = utils.get_boto3_client("ce", region_name=region)
 
     start, end = _last_full_month(reference_date)

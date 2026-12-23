@@ -180,7 +180,7 @@ def collect_budgets(account_id: str) -> list[dict[str, Any]]:
     skipped = 0
 
     # Budgets is a global service - use partition-aware home region
-    home_region = utils.get_partition_default_region()
+    home_region = utils.get_global_endpoint_region('budgets')
     budgets_client = utils.get_boto3_client('budgets', region_name=home_region)
 
     paginator = budgets_client.get_paginator('describe_budgets')
@@ -229,7 +229,7 @@ def collect_budget_notifications(account_id: str, budget_names: list[str]) -> li
     all_notifications = []
 
     # Budgets is a global service - use partition-aware home region
-    home_region = utils.get_partition_default_region()
+    home_region = utils.get_global_endpoint_region('budgets')
     budgets_client = utils.get_boto3_client('budgets', region_name=home_region)
 
     for budget_name in budget_names:

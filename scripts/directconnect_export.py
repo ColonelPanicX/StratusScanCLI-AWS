@@ -367,7 +367,7 @@ def collect_directconnect_gateways(regions: list[str]) -> list[dict[str, Any]]:
 
     # Direct Connect Gateways are global but accessed via a specific region
     # We only need to query from one region to get all gateways
-    primary_region = regions[0] if regions else 'us-east-1'
+    primary_region = regions[0] if regions else utils.get_partition_default_region()
 
     print(f"\nQuerying Direct Connect Gateways (global resources via {primary_region})")
 
@@ -424,7 +424,7 @@ def collect_virtual_gateway_associations(regions: list[str]) -> list[dict[str, A
     all_associations = []
 
     # Query from primary region (associations are global)
-    primary_region = regions[0] if regions else 'us-east-1'
+    primary_region = regions[0] if regions else utils.get_partition_default_region()
 
     print(f"\nQuerying VGW associations (global resources via {primary_region})")
 
@@ -498,7 +498,7 @@ def collect_transit_gateway_associations(regions: list[str]) -> list[dict[str, A
     all_associations = []
 
     # Query from primary region (associations are global)
-    primary_region = regions[0] if regions else 'us-east-1'
+    primary_region = regions[0] if regions else utils.get_partition_default_region()
 
     print(f"\nQuerying TGW associations (global resources via {primary_region})")
 

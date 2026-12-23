@@ -35,6 +35,7 @@ import logging
 import os
 import platform
 import re
+import socket
 import subprocess
 import sys
 import threading
@@ -6206,6 +6207,118 @@ def get_partition_default_region(partition: Optional[str] = None) -> str:
         return "us-gov-west-1"
     else:
         return "us-east-1"
+
+
+# Endpoint Region for APIs that are global (or have one control-plane endpoint)
+# in the Commercial partition. Every other service is reached through its own
+# per-Region endpoints and must not appear here. Sources (AWS General Reference
+# endpoint pages, read 12.23.2026):
+#   ce, budgets, cost-optimization-hub, savingsplans
+#       .../general/latest/gr/billing.html
+#   support          .../general/latest/gr/awssupport.html
+#   route53          .../general/latest/gr/r53.html ("specify us-east-1")
+#   shield           .../general/latest/gr/shield.html
+#   organizations    .../general/latest/gr/ao.html (global endpoint in us-east-1)
+#   globalaccelerator  Global Accelerator API Reference, Welcome ("you must specify
+#                      the US West (Oregon) Region")
+#   networkmanager   .../general/latest/gr/network_manager.html
+#   wafv2-cloudfront WAF CLOUDFRONT scope is served from us-east-1
+#   cloudfront       global; SDK signs in us-east-1
+# Home-Region services (IAM Identity Center, Control Tower) are NOT here: their
+# Region is discovered from AWS, see the exporters. Health is discovered too, see
+# get_health_endpoint_region().
+_GLOBAL_ENDPOINT_REGION_COMMERCIAL: dict[str, str] = {
+    "ce": "us-east-1",
+    "budgets": "us-east-1",
+    "cost-optimization-hub": "us-east-1",
+    "savingsplans": "us-east-1",
+    "support": "us-east-1",
+    "route53": "us-east-1",
+    "shield": "us-east-1",
+    "organizations": "us-east-1",
+    "cloudfront": "us-east-1",
+    "wafv2-cloudfront": "us-east-1",
+    "globalaccelerator": "us-west-2",
+    "networkmanager": "us-west-2",
+}
+
+# GovCloud has one control-plane Region for these. Verified: Organizations
+# (organizations/latest/userguide/region-support.html: endpoint in GovCloud
+# (US-West)), Route 53 (gr/r53.html: route53.us-gov.amazonaws.com, both GovCloud
+# Regions), Network Manager (gr/network_manager.html: routed through
+# us-gov-west-1), Health (govcloud-us/.../govcloud-health.html). Not individually
+# verified for GovCloud: budgets, savingsplans, shield, support, ce,
+# cost-optimization-hub; they keep the partition default Region as before.
+
+
+def get_global_endpoint_region(service: str, partition: Optional[str] = None) -> str:
+    """
+    Region to call a global / single-endpoint API through, for the partition.
+
+    The one place these Regions live. An unknown service raises rather than
+    defaulting, so a new global service cannot quietly inherit a guess.
+
+    Args:
+        service: Key from ``_GLOBAL_ENDPOINT_REGION_COMMERCIAL`` (usually the
+            boto3 service name).
+        partition: ``'aws'`` or ``'aws-us-gov'``; detected when omitted.
+
+    Raises:
+        ValueError: ``service`` has no documented global endpoint Region.
+    """
+    if service not in _GLOBAL_ENDPOINT_REGION_COMMERCIAL:
+        raise ValueError(
+            f"No documented global endpoint Region for service '{service}'. "
+            "Add it to utils._GLOBAL_ENDPOINT_REGION_COMMERCIAL with its source."
+        )
+    if partition is None:
+        partition = detect_partition()
+    if partition == "aws-us-gov":
+        return "us-gov-west-1"
+    return _GLOBAL_ENDPOINT_REGION_COMMERCIAL[service]
+
+
+#: The global Health endpoint; its CNAME names the active regional endpoint
+#: (Health User Guide, health-api.html "Choosing endpoints").
+_HEALTH_GLOBAL_HOST = "global.health.amazonaws.com"
+_HEALTH_ACTIVE_RE = re.compile(r"^health\.([a-z0-9-]+)\.amazonaws\.com\.?$")
+
+
+def get_health_endpoint_region(partition: Optional[str] = None) -> tuple[str, Optional[str]]:
+    """
+    Region for the AWS Health API, discovered rather than assumed.
+
+    Commercial: Health runs active-passive in us-east-1 / us-east-2 and the
+    global endpoint's DNS name resolves to the active one (Health User Guide,
+    health-api.html). The canonical name of ``global.health.amazonaws.com`` is
+    read and the Region parsed from it. GovCloud: a single regional endpoint in
+    us-gov-west-1 (GovCloud User Guide, govcloud-health.html), no lookup.
+
+    Returns:
+        ``(region, note)``. ``note`` is None when the Region was discovered
+        (or fixed by the partition); otherwise it says why the documented
+        default active Region (us-east-1) was used, for the Coverage Notes sheet.
+    """
+    if partition is None:
+        partition = detect_partition()
+    if partition == "aws-us-gov":
+        return "us-gov-west-1", None
+    try:
+        infos = socket.getaddrinfo(
+            _HEALTH_GLOBAL_HOST, 443, proto=socket.IPPROTO_TCP, flags=socket.AI_CANONNAME
+        )
+        canon = infos[0][3] if infos else ""
+        match = _HEALTH_ACTIVE_RE.match(canon)
+        if match:
+            return match.group(1), None
+        reason = f"DNS name '{canon or 'none'}' did not name a Health regional endpoint"
+    except OSError as exc:
+        reason = f"DNS lookup of {_HEALTH_GLOBAL_HOST} failed: {exc}"
+    return "us-east-1", (
+        f"Active Health endpoint Region could not be discovered ({reason}); "
+        "used us-east-1, the documented default active endpoint. Data from the "
+        "passive endpoint (us-east-2) can lag the active one."
+    )
 
 
 def get_default_regions(partition: Optional[str] = None) -> list[str]:

@@ -21,7 +21,7 @@ Output: Multi-worksheet Excel file with:
 import json
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional
 
 from botocore.exceptions import ClientError, UnknownServiceError
 
@@ -49,6 +49,77 @@ REQUIRED_ACTIONS = [
 
 args = utils.parse_script_args("Export AWS Control Tower landing zone configuration to Excel")
 
+# Region the landing zone is homed in, found by collect_landing_zone(). Every
+# Control Tower call after discovery goes to this Region.
+_HOME_REGION: Optional[str] = None
+
+# What the landing-zone search covered, for the workbook's Coverage Notes sheet.
+_DISCOVERY_NOTE: str = ''
+
+
+def _control_tower_region() -> str:
+    """Home Region found by discovery; raises rather than guess one."""
+    if not _HOME_REGION:
+        raise RuntimeError(
+            "Control Tower home Region is unknown because the landing zone lookup "
+            "did not find one; see the landing-zone failure above."
+        )
+    return _HOME_REGION
+
+
+def _arn_region(arn: str) -> str:
+    """Region field of an ARN (arn:partition:service:REGION:account:resource)."""
+    parts = arn.split(':')
+    if len(parts) < 6 or not parts[3]:
+        raise ValueError(f"Cannot read the home Region from landing zone ARN '{arn}'.")
+    return parts[3]
+
+
+def _find_landing_zone() -> tuple[Optional[str], Optional[str]]:
+    """
+    Return ``(landing_zone_arn, home_region)``, or ``(None, None)`` if no probed
+    Region returned a landing zone.
+
+    ListLandingZones returns the landing zone ARN from any commercial Region,
+    and the ARN's Region is the home Region; for an opt-in home Region it
+    answers only when called from that Region (Control Tower User Guide,
+    lz-api-list.html). So the partition's endpoint Region is asked first, then
+    each configured default Region. GovCloud behavior of this call is not
+    covered by that page (unverified); the same probe order applies.
+    """
+    global _DISCOVERY_NOTE
+    probes = [utils.get_partition_default_region()]
+    probes += [r for r in utils.get_default_regions() if r not in probes]
+    for region in probes:
+        client = utils.get_boto3_client('controltower', region_name=region)
+        try:
+            found = [
+                lz for page in utils.iter_pages(client, 'list_landing_zones')
+                for lz in page.get('landingZones', [])
+            ]
+        except ClientError as e:
+            error_code = e.response['Error']['Code']
+            if error_code in ('AccessDeniedException', 'ResourceNotFoundException'):
+                utils.log_info(f"ListLandingZones in {region}: {error_code}.")
+                continue
+            raise
+        arn = found[0].get('arn', '') if found else ''
+        if arn:
+            home = _arn_region(arn)
+            _DISCOVERY_NOTE = (
+                f'Landing zone home Region {home}, read from the ARN returned by '
+                f'ListLandingZones called in {region}.'
+            )
+            return arn, home
+    _DISCOVERY_NOTE = (
+        'No landing zone was returned from any probed Region: ' + ', '.join(probes) +
+        '. A landing zone homed in an opt-in Region is returned only when '
+        'ListLandingZones is called in that Region, so one homed elsewhere would '
+        'not appear here.'
+    )
+    return None, None
+
+
 def collect_landing_zone() -> dict[str, Any]:
     """
     Collect AWS Control Tower landing zone information (global service).
@@ -75,35 +146,16 @@ def collect_landing_zone() -> dict[str, Any]:
     """
     print("\n=== COLLECTING LANDING ZONE INFORMATION ===")
 
-    # Control Tower is a global service - use partition-aware home region
-    home_region = utils.get_partition_default_region()
-    ct_client = utils.get_boto3_client('controltower', region_name=home_region)
+    global _HOME_REGION
+    _HOME_REGION = None
 
-    try:
-        lz_list = [
-            lz for page in utils.iter_pages(ct_client, 'list_landing_zones')
-            for lz in page.get('landingZones', [])
-        ]
-    except ClientError as e:
-        error_code = e.response['Error']['Code']
-        if error_code in ('AccessDeniedException', 'ResourceNotFoundException'):
-            utils.log_info(
-                f"Control Tower landing zone not accessible ({error_code}); "
-                "treating as 'not set up' in this account."
-            )
-            return {}
-        raise
-
-    if not lz_list:
-        utils.log_warning("No landing zone found. Control Tower may not be set up.")
-        return {}
-
-    # Get details for the first (and typically only) landing zone
-    lz_arn = lz_list[0].get('arn', '')
-
+    lz_arn, home_region = _find_landing_zone()
     if not lz_arn:
-        utils.log_warning("Landing zone ARN not found")
+        utils.log_warning(f"No landing zone found. {_DISCOVERY_NOTE}")
         return {}
+    _HOME_REGION = home_region
+    utils.log_info(_DISCOVERY_NOTE)
+    ct_client = utils.get_boto3_client('controltower', region_name=home_region)
 
     # Get detailed landing zone information. A failure past this point means
     # a landing zone genuinely exists but we could not read it -- a real
@@ -509,8 +561,7 @@ def collect_enabled_controls(ous: list[dict[str, Any]]) -> list[dict[str, Any]]:
     print("\n=== COLLECTING ENABLED CONTROLS ===")
     all_controls = []
 
-    # Control Tower is a global service - use partition-aware home region
-    home_region = utils.get_partition_default_region()
+    home_region = _control_tower_region()
     ct_client = utils.get_boto3_client('controltower', region_name=home_region)
 
     # Control metadata comes from Control Catalog; None when the SDK predates it.
@@ -667,6 +718,7 @@ def main():
     failed scope must never be silently collapsed into "nothing to report"
     (07.15.2026 / 07.16.2026 audits).
     """
+    global _DISCOVERY_NOTE
     if not utils.ensure_dependencies('pandas', 'openpyxl'):
         return
     global pd
@@ -714,14 +766,15 @@ def main():
         failed_scopes.append(('landing-zone', str(e)))
         utils.log_error(f"Control Tower landing zone collection failed: {e}")
         landing_zone = {}
+        _DISCOVERY_NOTE = _DISCOVERY_NOTE or f'The landing zone lookup failed: {e}'
 
     if not landing_zone and not failed_scopes:
         # Genuine not-set-up state: Control Tower has no landing zone in
         # this account and the collection itself succeeded (no error).
         # Nothing to export; not a failure.
         utils.log_warning(
-            "No Control Tower landing zone found. Control Tower is not set "
-            "up in this account. Exiting."
+            "No Control Tower landing zone found from the probed Regions. "
+            f"{_DISCOVERY_NOTE} Exiting."
         )
         return
 
@@ -807,7 +860,14 @@ def main():
         filename = utils.create_export_filename(account_name, 'controltower', 'global')
 
         utils.log_info(f"Exporting to {filename}...")
-        utils.save_multiple_dataframes_to_excel(dataframes, filename)
+        coverage = [(
+            'Control Tower home Region',
+            _DISCOVERY_NOTE if _HOME_REGION else
+            f'Home Region NOT found, so Control Tower data could not be read. {_DISCOVERY_NOTE}',
+        )]
+        utils.save_multiple_dataframes_to_excel(
+            utils.with_coverage_notes(dataframes, coverage), filename
+        )
 
         # Log summary using correct function signature
         total_resources = len(controls)

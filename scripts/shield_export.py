@@ -77,7 +77,7 @@ def check_subscription() -> dict[str, Any]:
     """
     # Shield is a global service - always use us-east-1
     # Shield is a global service - use partition-aware home region
-    home_region = utils.get_partition_default_region()
+    home_region = utils.get_global_endpoint_region('shield')
     client = utils.get_boto3_client('shield', region_name=home_region)
 
     try:
@@ -174,7 +174,7 @@ def collect_protections() -> list[dict[str, Any]]:
             records it as a failed scope; it is never masked as empty).
     """
     protections_data = []
-    home_region = utils.get_partition_default_region()
+    home_region = utils.get_global_endpoint_region('shield')
     client = utils.get_boto3_client('shield', region_name=home_region)
 
     # List protections using paginator
@@ -230,7 +230,7 @@ def collect_attacks() -> list[dict[str, Any]]:
         list: List of attack information dictionaries
     """
     attacks_data = []
-    home_region = utils.get_partition_default_region()
+    home_region = utils.get_global_endpoint_region('shield')
     client = utils.get_boto3_client('shield', region_name=home_region)
 
     try:
@@ -308,7 +308,7 @@ def collect_emergency_contacts() -> list[dict[str, Any]]:
         list: List of emergency contact dictionaries
     """
     contacts_data = []
-    home_region = utils.get_partition_default_region()
+    home_region = utils.get_global_endpoint_region('shield')
     client = utils.get_boto3_client('shield', region_name=home_region)
 
     try:
@@ -345,7 +345,7 @@ def collect_protection_groups() -> list[dict[str, Any]]:
         list: List of protection group dictionaries
     """
     groups_data = []
-    home_region = utils.get_partition_default_region()
+    home_region = utils.get_global_endpoint_region('shield')
     client = utils.get_boto3_client('shield', region_name=home_region)
 
     try:
@@ -395,7 +395,7 @@ def collect_drt_access() -> dict[str, Any]:
     Returns:
         dict: DRT access information
     """
-    home_region = utils.get_partition_default_region()
+    home_region = utils.get_global_endpoint_region('shield')
     client = utils.get_boto3_client('shield', region_name=home_region)
 
     try:

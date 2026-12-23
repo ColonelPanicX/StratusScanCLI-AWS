@@ -189,7 +189,7 @@ def collect_savings_plans(states: list[str]) -> list[dict[str, Any]]:
 
     # Savings Plans is a global service but requires a region
     # Savings Plans is a global service - use partition-aware home region
-    home_region = utils.get_partition_default_region()
+    home_region = utils.get_global_endpoint_region('savingsplans')
     sp_client = utils.get_boto3_client('savingsplans', region_name=home_region)
 
     for state in states:
@@ -446,7 +446,7 @@ def collect_sp_cost_explorer(
     # Cost Explorer's API endpoint is ce.us-east-1.amazonaws.com (Cost
     # Management user guide, ce-api.html); GovCloud never reaches this line.
     try:
-        ce_client = utils.get_boto3_client('ce', region_name='us-east-1')
+        ce_client = utils.get_boto3_client('ce', region_name=utils.get_global_endpoint_region('ce'))
     except Exception as exc:  # noqa: BLE001 - stated on the sheet, never raised
         detail = f"Could not create Cost Explorer client: {exc}"
         for key, scope in (('monthly', 'cost_explorer_sp_utilization'),

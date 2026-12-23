@@ -152,7 +152,7 @@ def collect_accelerators() -> list[dict[str, Any]]:
     all_accelerators = []
 
     # Global Accelerator is accessed via us-west-2 region
-    region = 'us-west-2'
+    region = utils.get_global_endpoint_region('globalaccelerator')
     print(f"\nQuerying Global Accelerators (global service via {region})")
 
     globalaccelerator = utils.get_boto3_client('globalaccelerator', region_name=region)
@@ -204,7 +204,7 @@ def collect_listeners(accelerator_arns: list[str]) -> list[dict[str, Any]]:
     print("\n=== COLLECTING LISTENERS ===")
     all_listeners = []
 
-    region = 'us-west-2'
+    region = utils.get_global_endpoint_region('globalaccelerator')
 
     try:
         globalaccelerator = utils.get_boto3_client('globalaccelerator', region_name=region)
@@ -262,7 +262,7 @@ def collect_endpoint_groups(listener_arns: list[str]) -> list[dict[str, Any]]:
     print("\n=== COLLECTING ENDPOINT GROUPS ===")
     all_endpoint_groups = []
 
-    region = 'us-west-2'
+    region = utils.get_global_endpoint_region('globalaccelerator')
 
     try:
         globalaccelerator = utils.get_boto3_client('globalaccelerator', region_name=region)
@@ -327,7 +327,7 @@ def collect_endpoints(endpoint_group_arns: list[str]) -> list[dict[str, Any]]:
     print("\n=== COLLECTING ENDPOINTS ===")
     all_endpoints = []
 
-    region = 'us-west-2'
+    region = utils.get_global_endpoint_region('globalaccelerator')
 
     try:
         globalaccelerator = utils.get_boto3_client('globalaccelerator', region_name=region)
@@ -383,7 +383,7 @@ def collect_custom_routing_accelerators() -> list[dict[str, Any]]:
     print("\n=== COLLECTING CUSTOM ROUTING ACCELERATORS ===")
     all_custom_accelerators = []
 
-    region = 'us-west-2'
+    region = utils.get_global_endpoint_region('globalaccelerator')
     print(f"\nQuerying Custom Routing Accelerators (global service via {region})")
 
     try:
@@ -457,7 +457,7 @@ def collect_custom_routing_listeners(accelerator_arns: list[str]) -> list[dict[s
     print("\n=== COLLECTING CUSTOM ROUTING LISTENERS ===")
     all_listeners = []
 
-    region = 'us-west-2'
+    region = utils.get_global_endpoint_region('globalaccelerator')
 
     try:
         globalaccelerator = utils.get_boto3_client('globalaccelerator', region_name=region)
@@ -509,7 +509,7 @@ def collect_custom_routing_endpoint_groups(listener_arns: list[str]) -> list[dic
     print("\n=== COLLECTING CUSTOM ROUTING ENDPOINT GROUPS ===")
     all_endpoint_groups = []
 
-    region = 'us-west-2'
+    region = utils.get_global_endpoint_region('globalaccelerator')
 
     try:
         globalaccelerator = utils.get_boto3_client('globalaccelerator', region_name=region)

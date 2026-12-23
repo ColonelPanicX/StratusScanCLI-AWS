@@ -147,7 +147,7 @@ def list_cost_category_definitions() -> list[dict[str, Any]]:
             records it as a failed scope; it is never masked as empty).
     """
     # Cost Explorer is a global service - use partition-aware home region
-    home_region = utils.get_partition_default_region()
+    home_region = utils.get_global_endpoint_region('ce')
     ce = utils.get_boto3_client('ce', region_name=home_region)
 
     raw_refs = []
@@ -190,7 +190,7 @@ def list_cost_category_definitions() -> list[dict[str, Any]]:
 def describe_cost_category(cost_category_arn: str) -> dict[str, Any]:
     """Get detailed Cost Category definition."""
     # Cost Explorer is a global service - use partition-aware home region
-    home_region = utils.get_partition_default_region()
+    home_region = utils.get_global_endpoint_region('ce')
     ce = utils.get_boto3_client('ce', region_name=home_region)
 
     response = ce.describe_cost_category_definition(

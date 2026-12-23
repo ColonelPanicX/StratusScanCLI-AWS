@@ -235,7 +235,7 @@ def collect_web_acls(regions: list[str], scope: str = 'REGIONAL') -> tuple[list[
     if scope == 'CLOUDFRONT':
         utils.log_info("Scanning CloudFront (global) scope...")
         try:
-            web_acls = collect_web_acls_from_region('us-east-1', scope='CLOUDFRONT')
+            web_acls = collect_web_acls_from_region(utils.get_global_endpoint_region('wafv2-cloudfront'), scope='CLOUDFRONT')
             utils.log_success(f"Total WAF web ACLs (CLOUDFRONT) collected: {len(web_acls)}")
             return web_acls, []
         except Exception as e:
@@ -410,7 +410,7 @@ def collect_waf_rules(regions: list[str], scope: str = 'REGIONAL') -> list[dict[
 
     # CloudFront WAF is only in us-east-1
     if scope == 'CLOUDFRONT':
-        regions = ['us-east-1']
+        regions = [utils.get_global_endpoint_region('wafv2-cloudfront')]
 
     utils.log_info(f"Scanning {len(regions)} regions...")
 
@@ -523,7 +523,7 @@ def collect_ip_sets(regions: list[str], scope: str = 'REGIONAL') -> list[dict[st
 
     # CloudFront WAF is only in us-east-1
     if scope == 'CLOUDFRONT':
-        regions = ['us-east-1']
+        regions = [utils.get_global_endpoint_region('wafv2-cloudfront')]
 
     utils.log_info(f"Scanning {len(regions)} regions...")
 
@@ -632,7 +632,7 @@ def collect_rule_groups(regions: list[str], scope: str = 'REGIONAL') -> list[dic
     print(f"\n=== COLLECTING WAF RULE GROUPS ({scope}) ===")
 
     if scope == 'CLOUDFRONT':
-        regions = ['us-east-1']
+        regions = [utils.get_global_endpoint_region('wafv2-cloudfront')]
 
     utils.log_info(f"Scanning {len(regions)} regions...")
 

@@ -144,7 +144,7 @@ def get_anomaly_monitors() -> list[dict[str, Any]]:
         Exception: Any AWS/pagination error for the account scope (caller
             records it as a failed scope; it is never masked as empty).
     """
-    home_region = utils.get_partition_default_region()
+    home_region = utils.get_global_endpoint_region('ce')
     ce = utils.get_boto3_client('ce', region_name=home_region)
 
     raw_monitors = []
@@ -210,7 +210,7 @@ def get_anomaly_subscriptions(account_id: str) -> list[dict[str, Any]]:
         Exception: Any AWS/pagination error for the account scope (caller
             records it as a failed scope; it is never masked as empty).
     """
-    home_region = utils.get_partition_default_region()
+    home_region = utils.get_global_endpoint_region('ce')
     ce = utils.get_boto3_client('ce', region_name=home_region)
 
     raw_subscriptions = []
@@ -253,7 +253,7 @@ def get_anomaly_subscriptions(account_id: str) -> list[dict[str, Any]]:
 def get_anomalies(start_date: str, end_date: str, monitor_arn: str = None) -> list[dict[str, Any]]:
     """Get anomalies for a time period."""
     # Cost Explorer is a global service - use partition-aware home region
-    home_region = utils.get_partition_default_region()
+    home_region = utils.get_global_endpoint_region('ce')
     ce = utils.get_boto3_client('ce', region_name=home_region)
 
     anomalies = []

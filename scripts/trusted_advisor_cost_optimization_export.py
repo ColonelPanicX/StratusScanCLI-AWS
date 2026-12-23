@@ -109,7 +109,7 @@ def get_trusted_advisor_checks():
             swallowed into an empty check list.
     """
     # Support/Trusted Advisor is a global service - use partition-aware home region
-    home_region = utils.get_partition_default_region()
+    home_region = utils.get_global_endpoint_region('support')
     support_client = utils.get_boto3_client('support', region_name=home_region)
 
     try:
@@ -149,7 +149,7 @@ def get_check_result(check_id):
         Exception: any other real API error fetching this check's result.
     """
     # Support/Trusted Advisor is a global service - use partition-aware home region
-    home_region = utils.get_partition_default_region()
+    home_region = utils.get_global_endpoint_region('support')
     support_client = utils.get_boto3_client('support', region_name=home_region)
 
     try:

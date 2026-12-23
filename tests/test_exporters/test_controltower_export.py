@@ -68,6 +68,8 @@ def fake_aws_credentials(monkeypatch):
     monkeypatch.setenv("AWS_SECURITY_TOKEN", "testing")
     monkeypatch.setenv("AWS_SESSION_TOKEN", "testing")
     monkeypatch.setenv("AWS_DEFAULT_REGION", REGION)
+    # collect_enabled_controls() reads the Region collect_landing_zone() found.
+    monkeypatch.setattr(controltower_export, "_HOME_REGION", "us-west-2")
 
 
 @pytest.fixture(autouse=True)
@@ -140,11 +142,11 @@ class TestCollectLandingZone:
         client = MagicMock()
         _route_pages(client, 'list_landing_zones')
         client.list_landing_zones.return_value = {
-            "landingZones": [{"arn": "arn:aws:controltower::123456789012:landingzone/LZ1"}]
+            "landingZones": [{"arn": "arn:aws:controltower:us-west-2:123456789012:landingzone/LZ1"}]
         }
         client.get_landing_zone.return_value = {
             "landingZone": {
-                "arn": "arn:aws:controltower::123456789012:landingzone/LZ1",
+                "arn": "arn:aws:controltower:us-west-2:123456789012:landingzone/LZ1",
                 "version": "3.3",
                 "status": "ACTIVE",
                 "driftStatus": {"status": "IN_SYNC"},
@@ -250,8 +252,8 @@ class TestSilentCollectionFailureRegression:
         ct_client = MagicMock()
         catalog_client = MagicMock()
 
-        good = {"controlIdentifier": "AWS-GR_GOOD", "arn": "arn:aws:controltower::123456789012:control/good"}
-        bad = {"controlIdentifier": "AWS-GR_BAD", "arn": "arn:aws:controltower::123456789012:control/bad"}
+        good = {"controlIdentifier": "AWS-GR_GOOD", "arn": "arn:aws:controltower:us-west-2:123456789012:control/good"}
+        bad = {"controlIdentifier": "AWS-GR_BAD", "arn": "arn:aws:controltower:us-west-2:123456789012:control/bad"}
 
         paginator = MagicMock()
         paginator.paginate.return_value = [{"enabledControls": [good, bad]}]
@@ -287,7 +289,7 @@ class TestSilentCollectionFailureRegression:
         catalog columns carrying a stated 'Unavailable' value, not crash."""
         ct_client = MagicMock()
         control = {"controlIdentifier": "arn:aws:controltower:us-east-1::control/AWS-GR_S3_X",
-                   "arn": "arn:aws:controltower::123456789012:control/x"}
+                   "arn": "arn:aws:controltower:us-west-2:123456789012:control/x"}
         paginator = MagicMock()
         paginator.paginate.return_value = [{"enabledControls": [control]}]
         ct_client.get_paginator.return_value = paginator
@@ -331,7 +333,7 @@ class TestSilentCollectionFailureRegression:
         client = MagicMock()
         _route_pages(client, 'list_landing_zones')
         client.list_landing_zones.return_value = {
-            "landingZones": [{"arn": "arn:aws:controltower::123456789012:landingzone/LZ1"}]
+            "landingZones": [{"arn": "arn:aws:controltower:us-west-2:123456789012:landingzone/LZ1"}]
         }
         client.get_landing_zone.side_effect = _client_error(
             "InternalErrorException", "GetLandingZone"
@@ -496,7 +498,7 @@ class TestSilentCollectionFailureRegression:
             controltower_export,
             "collect_landing_zone",
             lambda: {
-                "ARN": "arn:aws:controltower::123456789012:landingzone/LZ1",
+                "ARN": "arn:aws:controltower:us-west-2:123456789012:landingzone/LZ1",
                 "Version": "3.3",
                 "Status": "ACTIVE",
                 "Drift Status": "IN_SYNC",

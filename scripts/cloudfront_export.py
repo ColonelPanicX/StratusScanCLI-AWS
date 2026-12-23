@@ -213,7 +213,7 @@ def collect_cloudfront_distributions() -> list[dict[str, Any]]:
     # CloudFront is global, but we need to specify a region for the client
     # us-east-1 is the standard region for global services
     # Cloudfront is a global service - use partition-aware home region
-    home_region = utils.get_partition_default_region()
+    home_region = utils.get_global_endpoint_region('cloudfront')
     cloudfront = utils.get_boto3_client('cloudfront', region_name=home_region)
 
     # Use paginator to handle large numbers of distributions
@@ -261,7 +261,7 @@ def collect_origin_details() -> list[dict[str, Any]]:
     print("\n=== COLLECTING ORIGIN DETAILS ===")
 
     origins_data = []
-    home_region = utils.get_partition_default_region()
+    home_region = utils.get_global_endpoint_region('cloudfront')
     cloudfront = utils.get_boto3_client('cloudfront', region_name=home_region)
 
     paginator = cloudfront.get_paginator('list_distributions')
@@ -344,7 +344,7 @@ def collect_cache_behaviors() -> list[dict[str, Any]]:
     print("\n=== COLLECTING CACHE BEHAVIOR DETAILS ===")
 
     behaviors_data = []
-    home_region = utils.get_partition_default_region()
+    home_region = utils.get_global_endpoint_region('cloudfront')
     cloudfront = utils.get_boto3_client('cloudfront', region_name=home_region)
 
     paginator = cloudfront.get_paginator('list_distributions')

@@ -26,8 +26,9 @@ import datetime
 import json
 import sys
 from pathlib import Path
+from typing import Optional
 
-from botocore.exceptions import ClientError
+from botocore.exceptions import ClientError, ParamValidationError
 
 # Add path to import utils module
 try:
@@ -75,37 +76,112 @@ args = utils.parse_script_args("Export IAM Identity Center (SSO) configuration t
 # Instance discovery
 # ---------------------------------------------------------------------------
 
-def get_identity_center_instance():
-    """
-    Get the IAM Identity Center instance ARN and Identity Store ID.
+# Region the Identity Center instance lives in, set by get_identity_center_instance().
+# Every sso-admin / identitystore call must go to this Region: the instance's
+# data is stored where it was enabled (IAM Identity Center User Guide, regions.html).
+_HOME_REGION: Optional[str] = None
 
-    Not wrapped in ``aws_error_handler``: a swallowed error here would return
-    (None, None), which is indistinguishable from IAM Identity Center being
-    genuinely disabled in this account. The empty-instances case (a clean,
-    valid API response with zero instances) is a legitimate account state and
-    is handled explicitly below without raising. Any other failure
-    (throttling, access denied, malformed response, etc.) is allowed to
-    propagate so the caller can record it as a FAILED scope rather than
-    silently treating it as "not enabled."
 
-    Returns:
-        tuple: (instance_arn, identity_store_id), or (None, None) if IAM
-            Identity Center is not enabled/configured in this account.
+def _identity_center_region() -> str:
+    """Home Region found by discovery; raises rather than guess one."""
+    if not _HOME_REGION:
+        raise RuntimeError(
+            "IAM Identity Center home Region was not discovered; "
+            "get_identity_center_instance() must succeed before any collector runs."
+        )
+    return _HOME_REGION
 
-    Raises:
-        Exception: Any AWS API error other than a legitimately empty instance
-            list (never masked as "not enabled").
-    """
-    home_region = utils.get_partition_default_region()
-    sso_admin_client = utils.get_boto3_client('sso-admin', region_name=home_region)
 
-    instances = [
-        i for page in utils.iter_pages(sso_admin_client, 'list_instances')
+def _identity_center_notes():
+    """Coverage Notes rows stating which Region the export read from."""
+    return [(
+        'IAM Identity Center home Region',
+        f'Read from {_HOME_REGION}, the instance\'s primary Region as reported by '
+        'sso-admin ListInstances (PrimaryRegion).',
+    )]
+
+
+def _list_instances(region, all_regions):
+    """ListInstances in one Region; ``all_regions`` asks for instances in every Region."""
+    client = utils.get_boto3_client('sso-admin', region_name=region)
+    extra = {'RegionScope': 'ALL_REGIONS'} if all_regions else {}
+    return [
+        i for page in utils.iter_pages(client, 'list_instances', **extra)
         for i in page.get('Instances', [])
     ]
 
+
+def _instance_home_region(instance, probed_region):
+    """Primary Region of an instance: the API field, else the Regions list, else the probe."""
+    primary = instance.get('PrimaryRegion')
+    if primary:
+        return primary
+    for entry in instance.get('Regions') or []:
+        if entry.get('IsPrimaryRegion') and entry.get('RegionName'):
+            return entry['RegionName']
+    return probed_region
+
+
+def get_identity_center_instance():
+    """
+    Get the IAM Identity Center instance ARN and Identity Store ID, and find
+    the Region the instance lives in.
+
+    ListInstances is Regional. With ``RegionScope=ALL_REGIONS`` it returns the
+    instances visible to the caller across all Regions, each with its
+    ``PrimaryRegion`` (sso-admin API Reference, ListInstances), so the home
+    Region is read from AWS, not assumed. The partition's default Region is
+    asked first. An SDK that predates ``RegionScope`` can only see one Region
+    per call, so each configured default Region is probed instead; an empty
+    result from that probe cannot prove Identity Center is absent, so it
+    raises instead of reporting "not enabled".
+
+    Not wrapped in ``aws_error_handler``: a swallowed error here would return
+    (None, None), which is indistinguishable from IAM Identity Center being
+    genuinely disabled. (None, None) is returned only when an all-Regions
+    ListInstances succeeded and listed nothing.
+
+    Returns:
+        tuple: (instance_arn, identity_store_id), or (None, None) if IAM
+            Identity Center is not enabled in any Region.
+
+    Raises:
+        RuntimeError: The home Region could not be determined.
+        Exception: Any other AWS error (never masked as "not enabled").
+    """
+    global _HOME_REGION
+    _HOME_REGION = None
+
+    probes = [utils.get_partition_default_region()]
+    probes += [r for r in utils.get_default_regions() if r not in probes]
+
+    instances, probed_region, errors = [], None, []
+    for region in probes:
+        try:
+            try:
+                instances = _list_instances(region, all_regions=True)
+            except ParamValidationError:
+                # Installed SDK has no RegionScope: this call sees one Region only.
+                instances = _list_instances(region, all_regions=False)
+                if not instances:
+                    errors.append(f"{region}: no instance visible (single-Region SDK call)")
+                    continue
+        except ClientError as e:
+            errors.append(f"{region}: {e.response.get('Error', {}).get('Code', 'ClientError')}")
+            continue
+        probed_region = region
+        break
+
+    if probed_region is None:
+        raise RuntimeError(
+            "Could not determine the IAM Identity Center home Region (this is not "
+            "'not enabled'). Probed: " + "; ".join(errors) + ". "
+            f"Upgrade the SDK ({utils.sdk_upgrade_command_str()}) so ListInstances can "
+            "search all Regions, or grant sso:ListInstances."
+        )
+
     if not instances:
-        utils.log_warning("No IAM Identity Center instances found in this account.")
+        utils.log_warning("ListInstances across all Regions returned no IAM Identity Center instances.")
         utils.log_info("IAM Identity Center may not be enabled or configured.")
         return None, None
 
@@ -118,7 +194,8 @@ def get_identity_center_instance():
             f"IAM Identity Center instance response is missing InstanceArn/IdentityStoreId: {instance}"
         )
 
-    utils.log_success(f"Found IAM Identity Center instance: {instance_arn}")
+    _HOME_REGION = _instance_home_region(instance, probed_region)
+    utils.log_success(f"Found IAM Identity Center instance: {instance_arn} (home Region {_HOME_REGION})")
     return instance_arn, identity_store_id
 
 
@@ -386,7 +463,7 @@ def collect_identity_center_users(identity_store_id, instance_arn):
         return []
 
     users_data = []
-    home_region = utils.get_partition_default_region()
+    home_region = _identity_center_region()
     identitystore_client = utils.get_boto3_client('identitystore', region_name=home_region)
     sso_admin_client = utils.get_boto3_client('sso-admin', region_name=home_region)
 
@@ -523,7 +600,7 @@ def collect_identity_center_groups(identity_store_id):
         return []
 
     groups_data = []
-    home_region = utils.get_partition_default_region()
+    home_region = _identity_center_region()
     identitystore_client = utils.get_boto3_client('identitystore', region_name=home_region)
 
     paginator = identitystore_client.get_paginator('list_groups')
@@ -700,7 +777,7 @@ def collect_identity_center_groups_detailed(identity_store_id):
         return []
 
     groups_data = []
-    home_region = utils.get_partition_default_region()
+    home_region = _identity_center_region()
     identitystore_client = utils.get_boto3_client('identitystore', region_name=home_region)
 
     paginator = identitystore_client.get_paginator('list_groups')
@@ -852,7 +929,7 @@ def collect_permission_sets(instance_arn):
         return []
 
     permission_sets_data = []
-    home_region = utils.get_partition_default_region()
+    home_region = _identity_center_region()
     sso_admin_client = utils.get_boto3_client('sso-admin', region_name=home_region)
 
     paginator = sso_admin_client.get_paginator('list_permission_sets')
@@ -1024,7 +1101,7 @@ def collect_comprehensive_users(identity_store_id, instance_arn):
         return []
 
     users_data = []
-    home_region = utils.get_partition_default_region()
+    home_region = _identity_center_region()
     identitystore_client = utils.get_boto3_client('identitystore', region_name=home_region)
     sso_admin_client = utils.get_boto3_client('sso-admin', region_name=home_region)
 
@@ -1169,7 +1246,7 @@ def collect_comprehensive_groups(identity_store_id, instance_arn):
         return []
 
     groups_data = []
-    home_region = utils.get_partition_default_region()
+    home_region = _identity_center_region()
     identitystore_client = utils.get_boto3_client('identitystore', region_name=home_region)
     sso_admin_client = utils.get_boto3_client('sso-admin', region_name=home_region)
 
@@ -1449,7 +1526,7 @@ def collect_comprehensive_permission_sets(instance_arn):
         return []
 
     permission_sets_data = []
-    home_region = utils.get_partition_default_region()
+    home_region = _identity_center_region()
     sso_admin_client = utils.get_boto3_client('sso-admin', region_name=home_region)
 
     paginator = sso_admin_client.get_paginator('list_permission_sets')
@@ -1592,7 +1669,9 @@ def _export_users_to_excel(users_data, account_id, account_name):
             'Identity Center Users': users_df,
         }
 
-        output_path = utils.save_multiple_dataframes_to_excel(data_frames, filename)
+        output_path = utils.save_multiple_dataframes_to_excel(
+            utils.with_coverage_notes(data_frames, _identity_center_notes()), filename
+        )
 
         if output_path:
             utils.log_success("AWS IAM Identity Center users exported successfully!")
@@ -1679,7 +1758,9 @@ def _export_combined_to_excel(users_data, groups_data, permission_sets_data, acc
         summary_df = pd.DataFrame(summary_data)
         data_frames['Summary'] = summary_df
 
-        output_path = utils.save_multiple_dataframes_to_excel(data_frames, filename)
+        output_path = utils.save_multiple_dataframes_to_excel(
+            utils.with_coverage_notes(data_frames, _identity_center_notes()), filename
+        )
 
         if output_path:
             utils.log_success("AWS IAM Identity Center data exported successfully!")
@@ -1757,7 +1838,9 @@ def _export_groups_to_excel(groups_data, account_id, account_name):
             'Groups Details': groups_df
         }
 
-        output_path = utils.save_multiple_dataframes_to_excel(data_frames, filename)
+        output_path = utils.save_multiple_dataframes_to_excel(
+            utils.with_coverage_notes(data_frames, _identity_center_notes()), filename
+        )
 
         if output_path:
             utils.log_success("AWS IAM Identity Center groups data exported successfully!")
@@ -1826,7 +1909,9 @@ def _export_permission_sets_to_excel(permission_sets_data, account_id, account_n
             'Summary': summary_df
         }
 
-        output_path = utils.save_multiple_dataframes_to_excel(data_frames, filename)
+        output_path = utils.save_multiple_dataframes_to_excel(
+            utils.with_coverage_notes(data_frames, _identity_center_notes()), filename
+        )
 
         if output_path:
             utils.log_success("AWS IAM Identity Center permission sets exported successfully!")
@@ -1928,7 +2013,9 @@ def _export_comprehensive_to_excel(users_data, groups_data, permission_sets_data
         summary_df = utils.sanitize_for_export(utils.prepare_dataframe_for_export(summary_df))
         data_frames['Summary'] = summary_df
 
-        output_path = utils.save_multiple_dataframes_to_excel(data_frames, filename)
+        output_path = utils.save_multiple_dataframes_to_excel(
+            utils.with_coverage_notes(data_frames, _identity_center_notes()), filename
+        )
 
         if output_path:
             utils.log_success("AWS IAM Identity Center comprehensive data exported successfully!")

@@ -57,8 +57,9 @@ args = utils.parse_script_args("Export AWS Network Manager global networks to Ex
 utils.setup_logging('network-manager-export')
 
 # Module-level home_region — set once in main() before any collect_* calls.
-# Network Manager is a global service; the region is partition-specific.
-home_region: str = 'us-west-2'
+# Network Manager is a global service; the region is partition-specific
+# (utils.get_global_endpoint_region), never the Region the operator picked.
+home_region: str = ''
 
 
 def _build_global_network_row(network: dict[str, Any]) -> dict[str, Any]:
@@ -352,7 +353,7 @@ def _run_export(account_id: str, account_name: str) -> None:
     registrations/CGW associations) stays graceful via its own
     ``aws_error_handler`` decorators.
     """
-    utils.log_info("Network Manager is a global service accessed through us-west-2.")
+    utils.log_info("Network Manager is a global service accessed through its partition endpoint Region.")
     utils.log_info("Scanning for global networks and SD-WAN topology...")
 
     # Account-scope failure tracking (see scripts/shield_export.py).
@@ -516,12 +517,12 @@ def _run_export(account_id: str, account_name: str) -> None:
 
 
 def main():
-    """Main execution function — 3-step state machine (region -> confirm -> export).
+    """Main execution function — 2-step state machine (confirm -> export).
 
-    Network Manager is a global service; region selection sets the API endpoint
-    partition (us-west-2 for Commercial, us-gov-west-1 for GovCloud). A single
-    region is selected and stored in the module-level home_region variable used
-    by all collector functions.
+    Network Manager is a global service; its API endpoint Region comes from
+    utils.get_global_endpoint_region (us-west-2 for Commercial, us-gov-west-1 for
+    GovCloud) and is stored in the module-level home_region variable used by all
+    collector functions.
     """
     global home_region
 
@@ -533,29 +534,19 @@ def main():
         account_id, account_name = utils.print_script_banner("AWS NETWORK MANAGER EXPORT")
 
         utils.log_info(f"Exporting Network Manager resources for account: {account_name} ({utils.mask_account_id(account_id)})")
-        utils.log_info("Network Manager is a global service accessed through us-west-2.")
+        utils.log_info("Network Manager is a global service accessed through its partition endpoint Region.")
 
-        step = 1
-        regions = None
+        # Global service: the endpoint Region is fixed per partition, so there is
+        # no Region to choose (the old prompt used the first Region picked).
+        home_region = utils.get_global_endpoint_region('networkmanager')
+        step = 2
 
         while True:
-            if step == 1:
-                result = utils.prompt_region_selection(service_name="Network Manager")
-                if result == 'back':
-                    sys.exit(10)
-                if result == 'exit':
-                    sys.exit(11)
-                regions = result
-                # Network Manager is global — use the first selected region as the API endpoint
-                home_region = regions[0]
-                step = 2
-
-            elif step == 2:
+            if step == 2:
                 msg = f"Ready to export Network Manager data (global service, endpoint: {home_region})."
                 result = utils.prompt_confirmation(msg)
                 if result == 'back':
-                    step = 1
-                    continue
+                    sys.exit(10)
                 if result == 'exit':
                     sys.exit(11)
                 step = 3

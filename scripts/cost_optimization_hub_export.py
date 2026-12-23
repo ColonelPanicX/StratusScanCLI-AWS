@@ -248,7 +248,7 @@ def _run_export(account_id: str, account_name: str) -> None:
     utils.log_info("Cost Optimization Hub API is only available in the us-east-1 region.")
 
     # Cost Optimization Hub is a global service - use partition-aware home region
-    home_region = utils.get_partition_default_region()
+    home_region = utils.get_global_endpoint_region('cost-optimization-hub')
     client = utils.get_boto3_client('cost-optimization-hub', region_name=home_region)
 
     # Check enrollment status

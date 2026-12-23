@@ -172,9 +172,12 @@ def collect_organizational_events(region: str, time_filter: dict[str, Any]) -> l
 
 def _run_export(account_id: str, account_name: str) -> None:
     """Collect AWS Health data and write the Excel export."""
-    # Health API endpoint: us-east-1 (Commercial global); GovCloud has a single endpoint in us-gov-west-1
-    region = utils.get_partition_default_region()
-    utils.log_info(f"AWS Health is a global service accessed through {region}.")
+    # Health runs active-passive; the global endpoint's DNS name names the active
+    # Region (GovCloud: fixed us-gov-west-1). See utils.get_health_endpoint_region.
+    region, region_note = utils.get_health_endpoint_region()
+    utils.log_info(f"AWS Health endpoint Region: {region}.")
+    if region_note:
+        utils.log_warning(region_note)
 
     # Ask user for time range
     if utils.is_auto_run():
@@ -325,6 +328,7 @@ def _run_export(account_id: str, account_name: str) -> None:
 
     utils.save_multiple_dataframes_to_excel(
         utils.with_coverage_notes(sheets, [
+            ('Health endpoint Region', region_note or f'Called the {region} endpoint (active endpoint from the global DNS name; GovCloud has a single us-gov-west-1 endpoint).'),
             ('Time Range', f'Events whose start time falls in the {time_desc}; older events are not collected.'),
             ('Event details and affected entities', 'Collected for every account event in the range; no cap.'),
             ('Organizational Events', 'Collected only when the account can call the organization-level Health APIs; see the log for the reason when this sheet is empty.'),

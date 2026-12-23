@@ -252,7 +252,7 @@ def get_billing_data(start_date, end_date):
     print(f"Fetching billing data from {start_date_str} through {last_day_str}...")
 
     # Create a Cost Explorer client
-    ce_client = utils.get_boto3_client('ce')
+    ce_client = utils.get_boto3_client('ce', region_name=utils.get_global_endpoint_region('ce'))
 
     billing_data = {}
     next_token = None
@@ -338,7 +338,7 @@ def get_record_type_breakdown(start_date, end_date):
         ClientError / BotoCoreError / KeyError / ValueError: caller decides;
         a failure here must not fail the main billing export.
     """
-    ce_client = utils.get_boto3_client('ce')
+    ce_client = utils.get_boto3_client('ce', region_name=utils.get_global_endpoint_region('ce'))
     breakdown = {}
     next_token = None
 
