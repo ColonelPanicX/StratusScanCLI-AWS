@@ -61,6 +61,35 @@ from botocore.exceptions import ConnectTimeoutError, EndpointConnectionError
 # running pip install).  stratusscan.py only needs utils for the menu; Excel
 # output is only needed when exporters actually write files.
 
+# ---------------------------------------------------------------------------
+# IAM actions utils.py itself calls (Issue #318). tests/test_iam_actions_318.py
+# keeps these in step with the code; tools/build_policies.py builds policies/
+# from them. sts:GetCallerIdentity needs no permission and is not listed.
+# ---------------------------------------------------------------------------
+
+#: Needed on every run (region discovery).
+REQUIRED_ACTIONS = [
+    "ec2:DescribeRegions",
+]
+#: Only for org-scan (--org): list the member accounts.
+ORG_SCAN_ACTIONS = [
+    "organizations:ListAccounts",
+]
+#: Only for org-scan: assume the scan role in each member account. Not in the
+#: generated policies, because it must be scoped to the target role ARNs, which
+#: only the operator knows (see policies/README.md).
+ORG_ASSUME_ACTIONS = [
+    "sts:AssumeRole",
+]
+#: Only for S3 delivery (output_settings.s3). Write access: separate policy,
+#: policies/s3-upload-permissions.json, scoped to one bucket and prefix.
+S3_DELIVERY_ACTIONS = [
+    "s3:DeleteObject",
+    "s3:GetBucketLocation",
+    "s3:ListBucket",
+    "s3:PutObject",
+]
+
 # Global logger instance
 logger = None
 # Tracks whether setup_logging() has been explicitly called
@@ -5927,6 +5956,27 @@ def build_arn(
 # ---------------------------------------------------------------------------
 
 
+#: Services with no GovCloud (``aws-us-gov``) endpoint. Also read by
+#: tools/build_policies.py to leave their actions out of the GovCloud policies.
+GOVCLOUD_UNAVAILABLE_SERVICES = frozenset({
+    "ce",
+    "globalaccelerator",
+    "trustedadvisor",
+    "cost-optimization-hub",
+    "appstream",
+    "chime",
+    "sumerian",
+    "gamelift",
+    "robomaker",
+    # Not offered in GovCloud per AWS Capabilities by Region (09.2026)
+    "apprunner",
+    "appsync",
+    "cloudfront",
+    # Agreement API endpoint exists only in us-east-1
+    "marketplace-agreement",
+})
+
+
 def is_service_available_in_partition(service: str, partition: str = "aws") -> bool:
     """
     Check if an AWS service is available in the specified partition.
@@ -5950,23 +6000,7 @@ def is_service_available_in_partition(service: str, partition: str = "aws") -> b
         )
         return False
 
-    govcloud_unavailable = {
-        "ce",
-        "globalaccelerator",
-        "trustedadvisor",
-        "cost-optimization-hub",
-        "appstream",
-        "chime",
-        "sumerian",
-        "gamelift",
-        "robomaker",
-        # Not offered in GovCloud per AWS Capabilities by Region (09.2026)
-        "apprunner",
-        "appsync",
-        "cloudfront",
-        # Agreement API endpoint exists only in us-east-1
-        "marketplace-agreement",
-    }
+    govcloud_unavailable = GOVCLOUD_UNAVAILABLE_SERVICES
 
     govcloud_limited = {
         "marketplace",

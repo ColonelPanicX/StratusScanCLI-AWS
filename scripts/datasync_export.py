@@ -38,6 +38,29 @@ except ImportError:
     else:
         sys.path.append(str(script_dir))
     import utils
+
+# IAM actions this module's AWS calls need (Issue #318). Checked against the code by
+# tests/test_iam_actions_318.py; policies/ is generated from it (tools/build_policies.py).
+REQUIRED_ACTIONS = [
+    "datasync:DescribeAgent",
+    "datasync:DescribeLocationEfs",
+    "datasync:DescribeLocationFsxLustre",
+    "datasync:DescribeLocationFsxOntap",
+    "datasync:DescribeLocationFsxOpenZfs",
+    "datasync:DescribeLocationFsxWindows",
+    "datasync:DescribeLocationHdfs",
+    "datasync:DescribeLocationNfs",
+    "datasync:DescribeLocationObjectStorage",
+    "datasync:DescribeLocationS3",
+    "datasync:DescribeLocationSmb",
+    "datasync:DescribeTask",
+    "datasync:DescribeTaskExecution",
+    "datasync:ListAgents",
+    "datasync:ListLocations",
+    "datasync:ListTaskExecutions",
+    "datasync:ListTasks",
+]
+
 args = utils.parse_script_args("Export AWS DataSync tasks and locations to Excel")
 
 utils.setup_logging('datasync-export')

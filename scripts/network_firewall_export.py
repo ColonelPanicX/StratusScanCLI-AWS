@@ -44,6 +44,19 @@ except ImportError:
     except ImportError:
         print("ERROR: Could not import the utils module. Make sure utils.py is in the StratusScan directory.")
         sys.exit(1)
+
+# IAM actions this module's AWS calls need (Issue #318). Checked against the code by
+# tests/test_iam_actions_318.py; policies/ is generated from it (tools/build_policies.py).
+REQUIRED_ACTIONS = [
+    "network-firewall:DescribeFirewall",
+    "network-firewall:DescribeFirewallPolicy",
+    "network-firewall:DescribeLoggingConfiguration",
+    "network-firewall:DescribeRuleGroup",
+    "network-firewall:ListFirewallPolicies",
+    "network-firewall:ListFirewalls",
+    "network-firewall:ListRuleGroups",
+]
+
 args = utils.parse_script_args("Export AWS Network Firewall policies and rule groups to Excel")
 
 

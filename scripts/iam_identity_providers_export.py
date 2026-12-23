@@ -24,6 +24,19 @@ except ImportError:
     else:
         sys.path.append(str(script_dir))
     import utils
+
+# IAM actions this module's AWS calls need (Issue #318). Checked against the code by
+# tests/test_iam_actions_318.py; policies/ is generated from it (tools/build_policies.py).
+REQUIRED_ACTIONS = [
+    "iam:GetOpenIDConnectProvider",
+    "iam:GetSAMLProvider",
+    "iam:ListOpenIDConnectProviderTags",
+    "iam:ListOpenIDConnectProviders",
+    "iam:ListRoles",
+    "iam:ListSAMLProviderTags",
+    "iam:ListSAMLProviders",
+]
+
 args = utils.parse_script_args("Export IAM identity providers to Excel")
 
 def _build_saml_row(iam_client, provider: dict[str, Any]) -> dict[str, Any]:

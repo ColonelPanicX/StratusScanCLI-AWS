@@ -26,6 +26,15 @@ except ImportError:
     else:
         sys.path.append(str(script_dir))
     import utils
+
+# IAM actions this module's AWS calls need (Issue #318). Checked against the code by
+# tests/test_iam_actions_318.py; policies/ is generated from it (tools/build_policies.py).
+REQUIRED_ACTIONS = [
+    "connect:ListInstances",
+    "connect:ListPhoneNumbersV2",
+    "connect:ListQueues",
+]
+
 args = utils.parse_script_args("Export Amazon Connect instances and resources to Excel")
 
 

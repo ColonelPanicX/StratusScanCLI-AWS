@@ -35,6 +35,19 @@ except ImportError:
     else:
         sys.path.append(str(script_dir))
     import utils
+
+# IAM actions this module's AWS calls need (Issue #318). Checked against the code by
+# tests/test_iam_actions_318.py; policies/ is generated from it (tools/build_policies.py).
+REQUIRED_ACTIONS = [
+    "ec2:DescribeVerifiedAccessEndpoints",
+    "ec2:DescribeVerifiedAccessGroups",
+    "ec2:DescribeVerifiedAccessInstanceLoggingConfigurations",
+    "ec2:DescribeVerifiedAccessInstances",
+    "ec2:DescribeVerifiedAccessTrustProviders",
+    "ec2:GetVerifiedAccessEndpointPolicy",
+    "ec2:GetVerifiedAccessGroupPolicy",
+]
+
 args = utils.parse_script_args("Export AWS Verified Access instances and groups to Excel")
 
 def format_tags(tags: list[dict[str, str]]) -> str:

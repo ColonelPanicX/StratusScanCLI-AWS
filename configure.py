@@ -51,6 +51,15 @@ except ImportError:
     sys.path.append(str(Path(__file__).parent))
     import utils
 
+# IAM actions this module's AWS calls need (Issue #318). Checked against the code by
+# tests/test_iam_actions_318.py; policies/ is generated from it (tools/build_policies.py).
+REQUIRED_ACTIONS = [
+    "ec2:DescribeInstances",
+    "iam:ListAccountAliases",
+    "iam:ListUsers",
+    "s3:ListAllMyBuckets",
+]
+
 # ============================================================================
 # GLOBAL STATE (for background checks)
 # ============================================================================
@@ -1388,9 +1397,7 @@ def permissions_management_menu():
 
 def show_policy_recommendations_brief():
     """Show brief policy recommendations."""
-    script_dir = Path(__file__).parent.absolute()
-    required_policy_path = script_dir / "policies" / "stratusscan-required-permissions.json"
-    optional_policy_path = script_dir / "policies" / "stratusscan-optional-permissions.json"
+    policies_dir = Path(__file__).parent.absolute() / "policies"
 
     print("\n" + "═" * 70)
     print("IAM POLICY RECOMMENDATIONS")
@@ -1398,46 +1405,42 @@ def show_policy_recommendations_brief():
 
     print("\nOption 1: CUSTOM POLICIES (Recommended - Least Privilege)")
     print("─" * 70)
-    print(f"Required Policy: {required_policy_path}")
-    print("  - Covers 100+ export scripts across 80+ AWS services")
-    print("  - Read-only permissions only (Get*, Describe*, List*)")
-    print("  - ~250 specific actions for precise access control")
-    print("")
-    print(f"Optional Policy: {optional_policy_path}")
-    print("  - Advanced features: Security Hub, Cost Optimization, Trusted Advisor")
-    print("  - ~60 additional actions for optional functionality")
+    print("Generated from the actions each exporter declares in code. Pick the")
+    print("partition you scan (commercial or govcloud); each is split into numbered")
+    print("parts when it is too long for one managed policy (6,144 characters).")
+    print(f"  {policies_dir / '<partition>-required-permissions-part<N>.json'}")
+    print(f"  {policies_dir / '<partition>-optional-permissions.json'}  (paid / opt-in services)")
+    print("  - Read-only; exact actions, no wildcards")
 
     print("\n" + "─" * 70)
     print("Option 2: AWS MANAGED POLICIES (Simpler but broader)")
     print("─" * 70)
-    print("  - ReadOnlyAccess (covers most needs)")
-    print("  - SecurityAudit (for security services)")
-    print("  - AWSBillingReadOnlyAccess (for cost data)")
+    print("  - SecurityAudit + ViewOnlyAccess, plus the actions they leave out")
+    print(f"    (per exporter: {policies_dir / 'EXPORTER-PERMISSIONS.md'})")
+    print("  - ReadOnlyAccess (broader)")
 
     print("\nFor detailed instructions, see:")
-    print(f"  {script_dir / 'policies' / 'README.md'}")
+    print(f"  {policies_dir / 'README.md'}")
 
     input("\nPress Enter to continue...")
 
 def show_policy_file_locations():
     """Show policy file locations."""
-    script_dir = Path(__file__).parent.absolute()
+    policies_dir = Path(__file__).parent.absolute() / "policies"
 
     print("\n" + "═" * 70)
     print("STRATUSSCAN POLICY FILES")
     print("═" * 70)
-    print("\nRequired Permissions Policy (Core Functionality):")
-    print(f"  {script_dir / 'policies' / 'stratusscan-required-permissions.json'}")
-    print("  Covers: EC2, S3, RDS, VPC, IAM, Lambda, and 70+ other services")
-    print("  Actions: ~250 read-only permissions")
-    print("")
-    print("Optional Permissions Policy (Advanced Features):")
-    print(f"  {script_dir / 'policies' / 'stratusscan-optional-permissions.json'}")
-    print("  Covers: Security Hub, Cost Optimization, Trusted Advisor, Identity Center")
-    print("  Actions: ~60 read-only permissions")
-    print("")
-    print("Complete Documentation:")
-    print(f"  {script_dir / 'policies' / 'README.md'}")
+    print("\nCore permissions (every run):")
+    print(f"  {policies_dir / 'commercial-required-permissions-part<N>.json'}")
+    print(f"  {policies_dir / 'govcloud-required-permissions-part<N>.json'}")
+    print("\nOptional permissions (Cost Explorer, Budgets, Trusted Advisor, Health, ML/AI ...):")
+    print(f"  {policies_dir / 'commercial-optional-permissions.json'}")
+    print(f"  {policies_dir / 'govcloud-optional-permissions.json'}")
+    print("\nWhich exporter needs which action, and what SecurityAudit/ViewOnlyAccess cover:")
+    print(f"  {policies_dir / 'EXPORTER-PERMISSIONS.md'}")
+    print("\nComplete Documentation:")
+    print(f"  {policies_dir / 'README.md'}")
     print("  Includes: Usage instructions, troubleshooting, GovCloud considerations")
 
     input("\nPress Enter to continue...")

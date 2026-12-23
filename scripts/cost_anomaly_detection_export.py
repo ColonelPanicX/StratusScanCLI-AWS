@@ -36,6 +36,15 @@ except ImportError:
     else:
         sys.path.append(str(script_dir))
     import utils
+
+# IAM actions this module's AWS calls need (Issue #318). Checked against the code by
+# tests/test_iam_actions_318.py; policies/ is generated from it (tools/build_policies.py).
+REQUIRED_ACTIONS = [
+    "ce:GetAnomalies",
+    "ce:GetAnomalyMonitors",
+    "ce:GetAnomalySubscriptions",
+]
+
 args = utils.parse_script_args("Export AWS Cost Anomaly Detection monitors and alerts to Excel")
 
 utils.setup_logging('cost-anomaly-detection-export')

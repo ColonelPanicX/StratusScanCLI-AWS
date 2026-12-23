@@ -25,6 +25,17 @@ except ImportError:
     else:
         sys.path.append(str(script_dir))
     import utils
+
+# IAM actions this module's AWS calls need (Issue #318). Checked against the code by
+# tests/test_iam_actions_318.py; policies/ is generated from it (tools/build_policies.py).
+REQUIRED_ACTIONS = [
+    "servicediscovery:GetNamespace",
+    "servicediscovery:GetService",
+    "servicediscovery:ListInstances",
+    "servicediscovery:ListNamespaces",
+    "servicediscovery:ListServices",
+]
+
 args = utils.parse_script_args("Export AWS Cloud Map namespaces and services to Excel")
 
 def _build_namespace_row(namespace_summary: dict, region: str) -> dict[str, Any]:

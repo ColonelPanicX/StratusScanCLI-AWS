@@ -33,6 +33,20 @@ except ImportError:
     else:
         sys.path.append(str(script_dir))
     import utils
+
+# IAM actions this module's AWS calls need (Issue #318). Checked against the code by
+# tests/test_iam_actions_318.py; policies/ is generated from it (tools/build_policies.py).
+REQUIRED_ACTIONS = [
+    "macie2:DescribeBuckets",
+    "macie2:DescribeClassificationJob",
+    "macie2:GetCustomDataIdentifier",
+    "macie2:GetFindings",
+    "macie2:GetMacieSession",
+    "macie2:ListClassificationJobs",
+    "macie2:ListCustomDataIdentifiers",
+    "macie2:ListFindings",
+]
+
 args = utils.parse_script_args("Export Amazon Macie findings and configuration to Excel")
 
 try:

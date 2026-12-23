@@ -36,6 +36,16 @@ except ImportError:
     else:
         sys.path.append(str(script_dir))
     import utils
+
+# IAM actions this module's AWS calls need (Issue #318). Checked against the code by
+# tests/test_iam_actions_318.py; policies/ is generated from it (tools/build_policies.py).
+REQUIRED_ACTIONS = [
+    "health:DescribeAffectedEntities",
+    "health:DescribeEventDetails",
+    "health:DescribeEvents",
+    "health:DescribeEventsForOrganization",
+]
+
 args = utils.parse_script_args("Export AWS Health events and affected entities to Excel")
 
 @utils.aws_error_handler("Collecting Health events", default_return=[])

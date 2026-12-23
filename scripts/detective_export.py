@@ -44,6 +44,17 @@ except ImportError:
     else:
         sys.path.append(str(script_dir))
     import utils
+
+# IAM actions this module's AWS calls need (Issue #318). Checked against the code by
+# tests/test_iam_actions_318.py; policies/ is generated from it (tools/build_policies.py).
+REQUIRED_ACTIONS = [
+    "detective:DescribeOrganizationConfiguration",
+    "detective:ListGraphs",
+    "detective:ListInvitations",
+    "detective:ListMembers",
+    "detective:ListTagsForResource",
+]
+
 args = utils.parse_script_args("Export Amazon Detective graphs and findings to Excel")
 
 

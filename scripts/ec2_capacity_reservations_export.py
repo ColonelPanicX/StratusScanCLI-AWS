@@ -35,6 +35,14 @@ except ImportError:
     else:
         sys.path.append(str(script_dir))
     import utils
+
+# IAM actions this module's AWS calls need (Issue #318). Checked against the code by
+# tests/test_iam_actions_318.py; policies/ is generated from it (tools/build_policies.py).
+REQUIRED_ACTIONS = [
+    "ec2:DescribeCapacityReservationFleets",
+    "ec2:DescribeCapacityReservations",
+]
+
 args = utils.parse_script_args("Export EC2 Capacity Reservations to Excel")
 
 utils.setup_logging('ec2-capacity-reservations-export')

@@ -24,6 +24,18 @@ except ImportError:
     else:
         sys.path.append(str(script_dir))
     import utils
+
+# IAM actions this module's AWS calls need (Issue #318). Checked against the code by
+# tests/test_iam_actions_318.py; policies/ is generated from it (tools/build_policies.py).
+REQUIRED_ACTIONS = [
+    "codebuild:BatchGetBuilds",
+    "codebuild:BatchGetProjects",
+    "codebuild:BatchGetReportGroups",
+    "codebuild:ListBuilds",
+    "codebuild:ListProjects",
+    "codebuild:ListReportGroups",
+]
+
 args = utils.parse_script_args("Export CodeBuild projects and builds to Excel")
 
 def _scan_projects_region(region: str) -> list[dict[str, Any]]:

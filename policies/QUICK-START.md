@@ -16,33 +16,35 @@ This will:
 
 ### Option A: Custom Policy (Recommended - Least Privilege)
 
-1. **Copy the policy file**:
+1. **Pick the files for your partition** (`commercial-*` or `govcloud-*`). The required policy is
+   several numbered parts because IAM limits a managed policy to 6,144 characters:
    ```bash
-   cat policies/stratusscan-required-permissions.json
+   ls policies/commercial-required-permissions-part*.json
    ```
 
-2. **Create IAM policy**:
+2. **Create one IAM policy per part**:
    - Go to [IAM Policies Console](https://console.aws.amazon.com/iam/home#/policies)
    - Click "Create policy" > "JSON" tab
-   - Paste the JSON content
-   - Name it: `StratusScanRequiredPermissions`
-   - Click "Create policy"
+   - Paste one part's JSON content
+   - Name it: `StratusScanCommercialRequired-1` (then `-2`, `-3`)
+   - Click "Create policy"; repeat for each part
 
-3. **Attach to your user/role**:
+3. **Attach all parts to your user/role**:
    - Go to your IAM user or role
    - Click "Add permissions" > "Attach policies directly"
-   - Search for `StratusScanRequiredPermissions`
+   - Search for `StratusScanCommercialRequired` and tick every part
    - Click "Add permissions"
 
 ### Option B: AWS Managed Policy (Simpler but broader)
 
-Attach the `ReadOnlyAccess` managed policy to your user/role.
+Attach the `ReadOnlyAccess` managed policy to your user/role, or `SecurityAudit` + `ViewOnlyAccess`
+plus the actions `policies/EXPORTER-PERMISSIONS.md` lists as missing from them.
 
 ## 3. (Optional) Add Advanced Features
 
-If you need Security Hub, Cost Optimization, or Trusted Advisor:
+If you need Cost Explorer, Budgets, Savings Plans, Compute Optimizer, Trusted Advisor, Health or the ML/AI exporters:
 
-1. Copy `policies/stratusscan-optional-permissions.json`
+1. Copy `policies/commercial-optional-permissions.json` (or `govcloud-optional-permissions.json`)
 2. Create policy named `StratusScanOptionalPermissions`
 3. Attach to your user/role
 

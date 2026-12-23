@@ -34,6 +34,12 @@ except ImportError:
 
 from .mapping import SERVICE_SCRIPT_MAP, get_canonical_service_name, get_scripts_for_service
 
+# IAM actions this module's AWS calls need (Issue #318). Checked against the code by
+# tests/test_iam_actions_318.py; policies/ is generated from it (tools/build_policies.py).
+REQUIRED_ACTIONS = [
+    "ce:GetCostAndUsage",
+]
+
 
 class BillCrossCheckUnavailable(Exception):
     """Raised when the bill cross-check cannot run (skip, not a failure)."""

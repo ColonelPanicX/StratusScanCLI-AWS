@@ -29,6 +29,16 @@ except ImportError:
     else:
         sys.path.append(str(script_dir))
     import utils
+
+# IAM actions this module's AWS calls need (Issue #318). Checked against the code by
+# tests/test_iam_actions_318.py; policies/ is generated from it (tools/build_policies.py).
+REQUIRED_ACTIONS = [
+    "redshift:DescribeClusterParameterGroups",
+    "redshift:DescribeClusterSnapshots",
+    "redshift:DescribeClusterSubnetGroups",
+    "redshift:DescribeClusters",
+]
+
 args = utils.parse_script_args("Export Amazon Redshift clusters to Excel")
 
 def load_redshift_pricing_data(region: str = 'us-east-1') -> dict[str, Any]:

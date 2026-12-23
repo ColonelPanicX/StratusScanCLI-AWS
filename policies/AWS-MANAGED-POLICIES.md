@@ -2,6 +2,11 @@
 
 This document lists the **AWS Managed Policies** required for StratusScan to function properly with **read-only access**.
 
+> Which exporter needs which action, and exactly what `SecurityAudit`, `ViewOnlyAccess` and
+> `ReadOnlyAccess` do and do not grant, is generated from the code in
+> [EXPORTER-PERMISSIONS.md](EXPORTER-PERMISSIONS.md). Where that table disagrees with the prose below,
+> the table is right.
+
 ## Recommended Approach: Use AWS Managed Policies
 
 Instead of creating custom inline policies, attach these AWS Managed Policies to your IAM users, roles, or Identity Center permission sets. AWS Managed Policies are maintained by AWS and automatically updated when new services or permissions are added.

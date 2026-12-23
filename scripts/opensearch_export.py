@@ -30,6 +30,15 @@ except ImportError:
     else:
         sys.path.append(str(script_dir))
     import utils
+
+# IAM actions this module's AWS calls need (Issue #318). Checked against the code by
+# tests/test_iam_actions_318.py; policies/ is generated from it (tools/build_policies.py).
+REQUIRED_ACTIONS = [
+    "es:DescribeDomain",
+    "es:ListDomainNames",
+    "es:ListTags",
+]
+
 args = utils.parse_script_args("Export Amazon OpenSearch Service domains to Excel")
 
 def load_opensearch_pricing_data(region: str = 'us-east-1') -> dict[str, Any]:

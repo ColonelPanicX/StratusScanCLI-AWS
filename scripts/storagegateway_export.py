@@ -29,6 +29,23 @@ except ImportError:
     else:
         sys.path.append(str(script_dir))
     import utils
+
+# IAM actions this module's AWS calls need (Issue #318). Checked against the code by
+# tests/test_iam_actions_318.py; policies/ is generated from it (tools/build_policies.py).
+REQUIRED_ACTIONS = [
+    "storagegateway:DescribeGatewayInformation",
+    "storagegateway:DescribeNFSFileShares",
+    "storagegateway:DescribeSMBFileShares",
+    "storagegateway:DescribeTapes",
+    "storagegateway:ListFileShares",
+    "storagegateway:ListGateways",
+    "storagegateway:ListLocalDisks",
+    "storagegateway:ListTagsForResource",
+    "storagegateway:ListTapePools",
+    "storagegateway:ListTapes",
+    "storagegateway:ListVolumes",
+]
+
 args = utils.parse_script_args("Export AWS Storage Gateway resources to Excel")
 
 # ============================================================================

@@ -40,6 +40,16 @@ except ImportError:
     else:
         sys.path.append(str(script_dir))
     import utils
+
+# IAM actions this module's AWS calls need (Issue #318). Checked against the code by
+# tests/test_iam_actions_318.py; policies/ is generated from it (tools/build_policies.py).
+REQUIRED_ACTIONS = [
+    "lakeformation:GetDataLakeSettings",
+    "lakeformation:ListLFTags",
+    "lakeformation:ListPermissions",
+    "lakeformation:ListResources",
+]
+
 args = utils.parse_script_args("Export AWS Lake Formation resources and permissions to Excel")
 
 def _scan_lakeformation_resources_region(region: str) -> list[dict[str, Any]]:

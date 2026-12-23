@@ -35,6 +35,18 @@ except ImportError:
     else:
         sys.path.append(str(script_dir))
     import utils
+
+# IAM actions this module's AWS calls need (Issue #318). Checked against the code by
+# tests/test_iam_actions_318.py; policies/ is generated from it (tools/build_policies.py).
+REQUIRED_ACTIONS = [
+    "rolesanywhere:GetCrl",
+    "rolesanywhere:GetProfile",
+    "rolesanywhere:GetTrustAnchor",
+    "rolesanywhere:ListCrls",
+    "rolesanywhere:ListProfiles",
+    "rolesanywhere:ListTrustAnchors",
+]
+
 args = utils.parse_script_args("Export IAM Roles Anywhere profiles and trust anchors to Excel")
 
 def format_tags(tags: list[dict[str, str]]) -> str:

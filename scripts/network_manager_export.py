@@ -39,6 +39,19 @@ except ImportError:
     else:
         sys.path.append(str(script_dir))
     import utils
+
+# IAM actions this module's AWS calls need (Issue #318). Checked against the code by
+# tests/test_iam_actions_318.py; policies/ is generated from it (tools/build_policies.py).
+REQUIRED_ACTIONS = [
+    "networkmanager:DescribeGlobalNetworks",
+    "networkmanager:GetConnections",
+    "networkmanager:GetCustomerGatewayAssociations",
+    "networkmanager:GetDevices",
+    "networkmanager:GetLinks",
+    "networkmanager:GetSites",
+    "networkmanager:GetTransitGatewayRegistrations",
+]
+
 args = utils.parse_script_args("Export AWS Network Manager global networks to Excel")
 
 utils.setup_logging('network-manager-export')

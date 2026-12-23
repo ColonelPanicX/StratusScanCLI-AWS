@@ -26,6 +26,21 @@ except ImportError:
     else:
         sys.path.append(str(script_dir))
     import utils
+
+# IAM actions this module's AWS calls need (Issue #318). Checked against the code by
+# tests/test_iam_actions_318.py; policies/ is generated from it (tools/build_policies.py).
+REQUIRED_ACTIONS = [
+    "ses:GetAccount",
+    "ses:GetConfigurationSet",
+    "ses:GetConfigurationSetEventDestinations",
+    "ses:GetEmailIdentity",
+    "ses:GetEmailTemplate",
+    "ses:ListConfigurationSets",
+    "ses:ListEmailIdentities",
+    "ses:ListEmailTemplates",
+    "ses:ListTagsForResource",
+]
+
 args = utils.parse_script_args("Export Amazon SES identities and configuration to Excel")
 
 # Setup logging

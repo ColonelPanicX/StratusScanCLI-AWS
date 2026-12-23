@@ -36,6 +36,22 @@ except ImportError:
     else:
         sys.path.append(str(script_dir))
     import utils
+
+# IAM actions this module's AWS calls need (Issue #318). Checked against the code by
+# tests/test_iam_actions_318.py; policies/ is generated from it (tools/build_policies.py).
+REQUIRED_ACTIONS = [
+    "mobiletargeting:GetApplicationSettings",
+    "mobiletargeting:GetApps",
+    "mobiletargeting:GetCampaigns",
+    "mobiletargeting:GetSegments",
+    "ses:GetAccount",
+    "ses:GetConfigurationSet",
+    "ses:GetEmailIdentity",
+    "ses:ListConfigurationSets",
+    "ses:ListEmailIdentities",
+    "ses:ListEmailTemplates",
+]
+
 args = utils.parse_script_args("Export Amazon SES and Pinpoint resources to Excel")
 
 utils.setup_logging('ses-pinpoint-export')

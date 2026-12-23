@@ -30,6 +30,17 @@ except ImportError:
     else:
         sys.path.append(str(script_dir))
     import utils
+
+# IAM actions this module's AWS calls need (Issue #318). Checked against the code by
+# tests/test_iam_actions_318.py; policies/ is generated from it (tools/build_policies.py).
+REQUIRED_ACTIONS = [
+    "appsync:ListApiKeys",
+    "appsync:ListDataSources",
+    "appsync:ListGraphqlApis",
+    "appsync:ListResolvers",
+    "appsync:ListTypes",
+]
+
 args = utils.parse_script_args("Export AWS AppSync GraphQL APIs to Excel")
 
 def _build_graphql_api_row(api: dict, region: str) -> dict[str, Any]:

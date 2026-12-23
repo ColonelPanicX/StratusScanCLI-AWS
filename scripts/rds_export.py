@@ -52,6 +52,15 @@ except ImportError:
         sys.exit(1)
 import pricing_feed  # noqa: E402  (repo root is on sys.path once utils has imported)
 
+# IAM actions this module's AWS calls need (Issue #318). Checked against the code by
+# tests/test_iam_actions_318.py; policies/ is generated from it (tools/build_policies.py).
+REQUIRED_ACTIONS = [
+    "ec2:DescribeSecurityGroups",
+    "ec2:DescribeVpcs",
+    "rds:DescribeDBClusters",
+    "rds:DescribeDBInstances",
+]
+
 args = utils.parse_script_args("Export RDS instances and clusters to Excel")
 
 # Dependency checking handled by utils.ensure_dependencies()

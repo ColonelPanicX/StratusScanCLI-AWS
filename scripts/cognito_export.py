@@ -25,6 +25,21 @@ except ImportError:
     else:
         sys.path.append(str(script_dir))
     import utils
+
+# IAM actions this module's AWS calls need (Issue #318). Checked against the code by
+# tests/test_iam_actions_318.py; policies/ is generated from it (tools/build_policies.py).
+REQUIRED_ACTIONS = [
+    "cognito-identity:DescribeIdentityPool",
+    "cognito-identity:ListIdentityPools",
+    "cognito-idp:DescribeIdentityProvider",
+    "cognito-idp:DescribeUserPool",
+    "cognito-idp:DescribeUserPoolClient",
+    "cognito-idp:ListGroups",
+    "cognito-idp:ListIdentityProviders",
+    "cognito-idp:ListUserPoolClients",
+    "cognito-idp:ListUserPools",
+]
+
 args = utils.parse_script_args("Export Amazon Cognito user pools and identity pools to Excel")
 
 def _build_user_pool_row(pool: dict, region: str) -> dict[str, Any]:

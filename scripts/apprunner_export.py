@@ -28,6 +28,19 @@ except ImportError:
     else:
         sys.path.append(str(script_dir))
     import utils
+
+# IAM actions this module's AWS calls need (Issue #318). Checked against the code by
+# tests/test_iam_actions_318.py; policies/ is generated from it (tools/build_policies.py).
+REQUIRED_ACTIONS = [
+    "apprunner:DescribeAutoScalingConfiguration",
+    "apprunner:DescribeCustomDomains",
+    "apprunner:DescribeService",
+    "apprunner:DescribeVpcConnector",
+    "apprunner:ListAutoScalingConfigurations",
+    "apprunner:ListServices",
+    "apprunner:ListVpcConnectors",
+]
+
 args = utils.parse_script_args("Export AWS App Runner services to Excel")
 
 def _build_service_row(service_summary: dict[str, Any], region: str) -> dict[str, Any]:

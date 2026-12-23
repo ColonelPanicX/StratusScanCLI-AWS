@@ -41,6 +41,25 @@ except ImportError:
     except ImportError:
         print("ERROR: Could not import the utils module. Make sure utils.py is in the StratusScan directory.")
         sys.exit(1)
+
+# IAM actions this module's AWS calls need (Issue #318). Checked against the code by
+# tests/test_iam_actions_318.py; policies/ is generated from it (tools/build_policies.py).
+REQUIRED_ACTIONS = [
+    "autoscaling:DescribeAutoScalingGroups",
+    "compute-optimizer:GetAutoScalingGroupRecommendations",
+    "compute-optimizer:GetEBSVolumeRecommendations",
+    "compute-optimizer:GetEC2InstanceRecommendations",
+    "compute-optimizer:GetECSServiceRecommendations",
+    "compute-optimizer:GetEnrollmentStatus",
+    "compute-optimizer:GetLambdaFunctionRecommendations",
+    "ec2:DescribeInstances",
+    "ec2:DescribeVolumes",
+    "ecs:ListClusters",
+    "ecs:ListServices",
+    "lambda:ListFunctions",
+    "lambda:ListProvisionedConcurrencyConfigs",
+]
+
 args = utils.parse_script_args("Export Compute Optimizer recommendations to Excel")
 @utils.aws_error_handler("Checking Compute Optimizer availability", default_return=False)
 def check_compute_optimizer_availability(region):

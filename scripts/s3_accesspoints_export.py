@@ -34,6 +34,20 @@ except ImportError:
     else:
         sys.path.append(str(script_dir))
     import utils
+
+# IAM actions this module's AWS calls need (Issue #318). Checked against the code by
+# tests/test_iam_actions_318.py; policies/ is generated from it (tools/build_policies.py).
+REQUIRED_ACTIONS = [
+    "s3:GetAccessPoint",
+    "s3:GetAccessPointConfigurationForObjectLambda",
+    "s3:GetAccessPointPolicy",
+    "s3:GetAccessPointPolicyStatus",
+    "s3:GetMultiRegionAccessPoint",
+    "s3:ListAccessPoints",
+    "s3:ListAccessPointsForObjectLambda",
+    "s3:ListMultiRegionAccessPoints",
+]
+
 args = utils.parse_script_args("Export S3 access points to Excel")
 
 

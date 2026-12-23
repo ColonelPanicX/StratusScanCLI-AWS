@@ -36,6 +36,19 @@ except ImportError:
     else:
         sys.path.append(str(script_dir))
     import utils
+
+# IAM actions this module's AWS calls need (Issue #318). Checked against the code by
+# tests/test_iam_actions_318.py; policies/ is generated from it (tools/build_policies.py).
+REQUIRED_ACTIONS = [
+    "verifiedpermissions:GetIdentitySource",
+    "verifiedpermissions:GetPolicy",
+    "verifiedpermissions:GetPolicyStore",
+    "verifiedpermissions:ListIdentitySources",
+    "verifiedpermissions:ListPolicies",
+    "verifiedpermissions:ListPolicyStores",
+    "verifiedpermissions:ListPolicyTemplates",
+]
+
 args = utils.parse_script_args("Export Amazon Verified Permissions policy stores to Excel")
 
 utils.setup_logging('verifiedpermissions-export')

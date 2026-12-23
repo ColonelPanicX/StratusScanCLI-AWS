@@ -44,6 +44,20 @@ except ImportError:
     except ImportError:
         print("ERROR: Could not import the utils module. Make sure utils.py is in the StratusScan directory.")
         sys.exit(1)
+
+# IAM actions this module's AWS calls need (Issue #318). Checked against the code by
+# tests/test_iam_actions_318.py; policies/ is generated from it (tools/build_policies.py).
+REQUIRED_ACTIONS = [
+    "config:DescribeComplianceByConfigRule",
+    "config:DescribeConfigRules",
+    "config:DescribeConfigurationRecorderStatus",
+    "config:DescribeConfigurationRecorders",
+    "config:DescribeConformancePackCompliance",
+    "config:DescribeConformancePacks",
+    "config:DescribeDeliveryChannels",
+    "config:GetComplianceSummaryByConfigRule",
+]
+
 args = utils.parse_script_args("Export AWS Config rules, recorders, and compliance data to Excel")
 
 

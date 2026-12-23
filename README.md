@@ -72,7 +72,7 @@ Built-in cost reference data stored as static JSON files in `reference/`. No liv
 - Automatic partition detection from caller ARN or region
 - FIPS endpoints injected automatically for `us-gov-west-1` and `us-gov-east-1`
 - Service availability checks guard against calling services unavailable in GovCloud (Cost Explorer, Global Accelerator, Trusted Advisor, Cost Optimization Hub, and others)
-- Four IAM policy files covering Commercial/GovCloud × required/optional permission sets
+- Generated IAM policies for Commercial/GovCloud × required/optional permission sets, plus a per-exporter permission table
 
 ---
 
@@ -258,27 +258,22 @@ From the main menu, **Output Management > Create Output Archive** zips all files
 
 ## AWS Permissions
 
-StratusScan requires read-only access. Four purpose-built IAM policies are provided in `policies/`:
+StratusScan requires read-only access. Each exporter declares the IAM actions its calls need in a module-level `REQUIRED_ACTIONS` list; a test fails when a list and the code disagree, and `tools/build_policies.py` generates the policy files in `policies/` from the lists.
 
-### AWS Commercial
-
-| Policy file | Purpose |
+| File (in `policies/`) | Purpose |
 |---|---|
-| `commercial-required-permissions.json` | Core StratusScan functionality (~230 actions) |
-| `commercial-optional-permissions.json` | ML/AI, CloudFront, Global Accelerator (~38 additional actions) |
-
-### AWS GovCloud (US)
-
-| Policy file | Purpose |
-|---|---|
-| `govcloud-required-permissions.json` | Core functionality, FedRAMP-compatible |
-| `govcloud-optional-permissions.json` | Available ML/AI services in GovCloud |
+| `commercial-required-permissions-part1.json` ... `-part3.json` | Core functionality, AWS Commercial (a managed policy is limited to 6,144 characters, so the list is split; attach every part) |
+| `commercial-optional-permissions.json` | Paid, opt-in or support-plan services: Cost Explorer, Budgets, Savings Plans, Compute Optimizer, Trusted Advisor, Health, ML/AI, CloudFront |
+| `govcloud-required-permissions-part1.json` ... `-part3.json`, `govcloud-optional-permissions.json` | The same for AWS GovCloud (US), without services that have no GovCloud endpoint |
+| [`EXPORTER-PERMISSIONS.md`](policies/EXPORTER-PERMISSIONS.md) | Every exporter, every action, and whether `SecurityAudit`, `ViewOnlyAccess` and `ReadOnlyAccess` grant it. Use it to see what to add if you run under `SecurityAudit` + `ViewOnlyAccess`. |
 
 **GovCloud service availability notes:**
 - Global Accelerator, Cost Explorer, Trusted Advisor, and Cost Optimization Hub are not available in GovCloud — StratusScan skips these automatically. Cognito, Comprehend, Connect, Rekognition, Bedrock, and Compute Optimizer are available in GovCloud (Comprehend, Connect and Rekognition only in `us-gov-west-1`), so their exporters now run there
 - CloudFront operates outside the ITAR boundary and is excluded from GovCloud policy files
 
-All policies are compatible with both IAM (attach to users/roles) and IAM Identity Center (use as Permission Set inline policies).
+All policies are compatible with both IAM (attach to users/roles) and IAM Identity Center (attach the parts to a permission set as customer managed policies).
+
+After changing an exporter's AWS calls: `python tools/build_policies.py --suggest` shows what its list should say, and `python tools/build_policies.py --write` regenerates `policies/`.
 
 See [`policies/README.md`](policies/README.md) for full details.
 
