@@ -1309,7 +1309,7 @@ def _audit_counts(report_df) -> dict:
              & (report_df["Status"] != utils.RUN_STATUS_FAILED)).sum()
         ) if not report_df.empty else 0,
         "failed": counts.get(utils.RUN_STATUS_FAILED, 0),
-        "total_assets": int(report_df["Assets"].sum()) if not report_df.empty else 0,
+        "total_assets": int(report_df["Rows"].sum()) if not report_df.empty else 0,
     }
 
 
@@ -1435,7 +1435,7 @@ def _run_full_audit(regions_arg, output) -> None:
     print("FULL AUDIT COMPLETE")
     print("=" * 60)
     print(f"  Exporters run : {len(exporters)}  ({int(run_duration)}s total)")
-    print(f"  With data     : {c['ok']}  ({c['total_assets']} assets)")
+    print(f"  With data     : {c['ok']}  ({c['total_assets']} rows)")
     print(f"  Empty (0)     : {c['empty']}")
     print(f"  No output     : {c['no_output']}")
     print(f"  Failed        : {c['failed']}")
@@ -1546,7 +1546,7 @@ def _run_org_audit(regions_arg, output, scan_role, exclude_arg) -> None:
             "no_output": c["no_output"], "scp_denied": c["scp_denied"], "failed": c["failed"],
             "total_assets": c["total_assets"], "report": report_loc or "", "detail": "",
         })
-        print(f"  done — {c['ok']} with data, {c['total_assets']} assets, {c['failed']} failed")
+        print(f"  done — {c['ok']} with data, {c['total_assets']} rows, {c['failed']} failed")
 
     org_duration = time.monotonic() - org_start
 
@@ -1562,7 +1562,7 @@ def _run_org_audit(regions_arg, output, scan_role, exclude_arg) -> None:
     print("ORGANIZATION AUDIT COMPLETE")
     print("=" * 60)
     print(f"  Accounts        : {len(accounts)}  ({int(org_duration)}s total)")
-    print(f"  Scanned         : {n_scanned}  ({total_assets} assets)")
+    print(f"  Scanned         : {n_scanned}  ({total_assets} rows)")
     print(f"  Role failed     : {n_role_failed}")
     print(f"  Org summary     : {summary_loc}")
     print("=" * 60)

@@ -1332,6 +1332,10 @@ def _remove_failed_output(path: Any) -> None:
 
 EXCEL_CELL_LIMIT = 32767
 TRUNCATION_SHEET_NAME = "Truncated Cells"
+# Sheets that describe an export rather than hold exported data. Never counted
+# in the run report's Rows figure (#336). COVERAGE_SHEET_NAME is defined later
+# in this module, so its literal is repeated here and pinned by a test.
+NON_DATA_SHEET_NAMES = ("Coverage Notes", TRUNCATION_SHEET_NAME)
 
 
 def limit_cell_lengths(df, sheet_name: str = "Data"):
@@ -2051,6 +2055,12 @@ def _record_run_manifest(
         return
 
     try:
+        # Notes sheets describe the export, they are not exported data (#336).
+        if sheets:
+            for note_sheet in NON_DATA_SHEET_NAMES:
+                rows -= int(sheets.get(note_sheet, 0) or 0)
+            sheets = {k: v for k, v in sheets.items() if k not in NON_DATA_SHEET_NAMES}
+            rows = max(rows, 0)
         record = {
             "timestamp": datetime.datetime.now().isoformat(timespec="seconds"),
             "exporter": os.environ.get("STRATUSSCAN_CURRENT_EXPORTER", "").strip() or None,
@@ -2256,7 +2266,10 @@ def build_run_report_dataframe(
     Each row is one exporter attempted, with a status that distinguishes the
     outcomes auditors care about: OK (data found), EMPTY (ran, 0 assets),
     NO OUTPUT (ran clean but nothing to export — e.g. service not in partition)
-    and FAILED. Regions an SCP explicitly denied do not change the status: it
+    and FAILED. The Rows figure is the row count across every data sheet of the
+    exporter's output (primary and child-resource sheets alike); it is a count of
+    rows, not of distinct assets, and never includes Coverage Notes or Truncated
+    Cells (#336). Regions an SCP explicitly denied do not change the status: it
     is judged on the regions the scan could reach, and the denied regions are
     listed in the ``Regions Denied by SCP`` column. The asset count is recorded
     even when no spreadsheet exists, which is precisely what kills the "no EC2
@@ -2298,7 +2311,7 @@ def build_run_report_dataframe(
         ]
         recs = [r for r in recs if r.get("status") != "failed"]
         written = [r for r in recs if r.get("status") == "written"]
-        assets = sum(int(r.get("rows") or 0) for r in recs)
+        rows_total = sum(int(r.get("rows") or 0) for r in recs)
 
         if not res.get("success", False) or failed_steps:
             status = RUN_STATUS_FAILED
@@ -2336,7 +2349,7 @@ def build_run_report_dataframe(
         rows.append({
             "Exporter": exporter,
             "Status": status,
-            "Assets": assets,
+            "Rows": rows_total,
             "Output File": file_loc,
             "Sheets": sheets_str,
             "Regions": regions,
@@ -2345,7 +2358,7 @@ def build_run_report_dataframe(
             "Detail": detail,
         })
 
-    columns = ["Exporter", "Status", "Assets", "Output File", "Sheets", "Regions",
+    columns = ["Exporter", "Status", "Rows", "Output File", "Sheets", "Regions",
                RUN_REPORT_DENIED_COLUMN, "Duration (s)", "Detail"]
     df = pd.DataFrame(rows, columns=columns)
     if not df.empty:
@@ -2464,13 +2477,13 @@ def build_org_summary_dataframe(account_summaries: list[dict[str, Any]]):
             "No Output": s.get("no_output", 0),
             "Failed": s.get("failed", 0),
             "SCP-Denied": s.get("scp_denied", 0),
-            "Total Assets": s.get("total_assets", 0),
+            "Total Rows": s.get("total_assets", 0),
             "Report": s.get("report", ""),
             "Detail": s.get("detail", ""),
         })
 
     columns = ["Account ID", "Account", "Status", "Exporters", "With Data",
-               "Empty", "No Output", "Failed", "SCP-Denied", "Total Assets", "Report", "Detail"]
+               "Empty", "No Output", "Failed", "SCP-Denied", "Total Rows", "Report", "Detail"]
     df = pd.DataFrame(rows, columns=columns)
     if not df.empty:
         df = df.sort_values("Account").reset_index(drop=True)

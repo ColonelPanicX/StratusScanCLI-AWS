@@ -199,7 +199,7 @@ class TestRunReport:
         )
         r = rows["a_export.py"]
         assert r["Status"] == utils.RUN_STATUS_OK
-        assert r["Assets"] == 4
+        assert r["Rows"] == 4
         assert r["Output File"] == "a.xlsx"
         assert r[utils.RUN_REPORT_DENIED_COLUMN] == "us-west-1, us-west-2"
         assert r["Detail"] == ""
@@ -215,7 +215,7 @@ class TestRunReport:
         )
         r = rows["vpc_export.py"]
         assert r["Status"] == utils.RUN_STATUS_EMPTY
-        assert r["Assets"] == 0
+        assert r["Rows"] == 0
         assert r[utils.RUN_REPORT_DENIED_COLUMN] == "us-west-1"
 
     def test_denial_record_alone_is_not_mistaken_for_empty(self):

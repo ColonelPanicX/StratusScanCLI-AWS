@@ -110,7 +110,7 @@ class TestRunFullAudit:
         df = pd.read_excel(reports[0])
         rows = {r["Exporter"]: r for r in df.to_dict("records")}
         assert rows["alpha_export.py"]["Status"] == utils.RUN_STATUS_OK
-        assert rows["alpha_export.py"]["Assets"] == 7
+        assert rows["alpha_export.py"]["Rows"] == 7
         assert rows["zeta_export.py"]["Status"] == utils.RUN_STATUS_FAILED
 
         # The per-run manifest was written next to the report

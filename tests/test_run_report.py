@@ -50,9 +50,9 @@ class TestBuildRunReport:
 
     def test_asset_counts(self):
         rows = _rows_by_exporter(self._build())
-        assert rows["ec2_export.py"]["Assets"] == 5
-        assert rows["vpc_export.py"]["Assets"] == 0
-        assert rows["rds_export.py"]["Assets"] == 0
+        assert rows["ec2_export.py"]["Rows"] == 5
+        assert rows["vpc_export.py"]["Rows"] == 0
+        assert rows["rds_export.py"]["Rows"] == 0
 
     def test_output_file_only_for_written(self):
         rows = _rows_by_exporter(self._build())
@@ -75,7 +75,7 @@ class TestBuildRunReport:
     def test_empty_inputs_yield_empty_frame_with_columns(self):
         df = utils.build_run_report_dataframe([], [])
         assert df.empty
-        assert "Status" in df.columns and "Assets" in df.columns
+        assert "Status" in df.columns and "Rows" in df.columns
 
 
 class TestOutputDestinationOverride:

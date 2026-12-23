@@ -98,9 +98,9 @@ class TestOrgSummary:
         assert list(df["Account"]) == ["Dev", "Prod"]  # sorted
         prod = {r["Account"]: r for r in df.to_dict("records")}["Prod"]
         assert prod["Status"] == utils.ACCOUNT_STATUS_SCANNED
-        assert prod["Total Assets"] == 7
+        assert prod["Total Rows"] == 7
         assert prod["Report"] == "s3://b/prod.xlsx"
-        for col in ("Account ID", "Status", "With Data", "Failed", "Total Assets", "Report"):
+        for col in ("Account ID", "Status", "With Data", "Failed", "Total Rows", "Report"):
             assert col in df.columns
 
     def test_empty_inputs(self):
@@ -174,7 +174,7 @@ class TestRunOrgAudit:
         df = pd.read_excel(summaries[0])
         rows = {r["Account"]: r for r in df.to_dict("records")}
         assert rows["Prod"]["Status"] == utils.ACCOUNT_STATUS_SCANNED
-        assert rows["Prod"]["Total Assets"] == 7
+        assert rows["Prod"]["Total Rows"] == 7
         assert rows["Dev"]["Status"] == utils.ACCOUNT_STATUS_ROLE_FAILED
 
     def test_every_account_scanned_exits_zero(self, org_env, monkeypatch):
