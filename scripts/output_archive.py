@@ -58,8 +58,12 @@ def _create_archive(account_name: str) -> bool:
         return False
 
     current_date = datetime.datetime.now().strftime("%m.%d.%Y")
-    zip_filename = f"{account_name}-export-{current_date}.zip"
-    zip_path = Path(__file__).parent.parent / zip_filename
+    # Sanitized like every other output name; a same-day rerun gets -v2 (#328).
+    zip_path = utils.unique_output_path(
+        Path(__file__).parent.parent,
+        f"{utils.sanitize_filename_component(account_name)}-export-{current_date}.zip",
+    )
+    zip_filename = zip_path.name
 
     print(f"\nFound {len(files)} file(s) to archive.")
     print(f"Creating: {zip_filename}\n")

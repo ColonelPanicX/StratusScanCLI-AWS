@@ -185,8 +185,9 @@ def _write_markdown_report(
 
     mode_label = 'deep' if mode == 'deep' else 'quick'
     timestamp = utils.get_export_date()
-    filename = f"{account_name}-discovery-{mode_label}-{timestamp}.md"
-    filepath = reports_dir / filename
+    safe_account = utils.sanitize_filename_component(account_name)
+    filename = f"{safe_account}-discovery-{mode_label}-{timestamp}.md"
+    filepath = utils.unique_output_path(reports_dir, filename)
 
     now = datetime.now().strftime('%Y-%m-%d %H:%M UTC')
     scan_label = 'Deep Scan' if mode == 'deep' else 'Quick Scan'
@@ -367,6 +368,7 @@ def _session_output_records(session: Optional[dict], results: list) -> list[dict
             'status': r.get('status', 'unknown'),
             'duration_s': r.get('duration_s', 0.0),
             'output_file': r.get('output_file'),
+            'output_files': r.get('output_files') or [],
         })
         seen_keys.add(key)
 
@@ -378,6 +380,7 @@ def _session_output_records(session: Optional[dict], results: list) -> list[dict
             'status': 'success' if r.success else 'failed',
             'duration_s': r.duration_seconds,
             'output_file': r.output_file,
+            'output_files': list(getattr(r, 'output_files', None) or []),
         })
         seen_keys.add(r.script)
 
@@ -401,6 +404,14 @@ def _partition_records(records: list[dict]) -> tuple[list[dict], list[dict], lis
     seen_files: set[str] = set()
 
     for rec in records:
+        # Every file the run manifest reported for this exporter: the other CSV
+        # sheets, and the FAILED marker of a partly failed exporter (#328).
+        for extra in rec.get('output_files') or []:
+            extra_path = Path(extra)
+            if extra_path.exists() and str(extra_path) not in seen_files:
+                files.append(extra_path)
+                seen_files.add(str(extra_path))
+
         out = rec.get('output_file')
         if not out:
             if rec.get('status') == 'success':
@@ -555,22 +566,35 @@ def _zip_export_files(
         return None
 
     timestamp = utils.get_export_date()
-    zip_name = f"{account_name}-service-discovery-export-{timestamp}.zip"
-    zip_path = _service_discovery_dir() / zip_name
+    safe_account = utils.sanitize_filename_component(account_name)
+    zip_name = f"{safe_account}-service-discovery-export-{timestamp}.zip"
+    # A second archive on the same day gets -v2, never replaces the first (#328).
+    zip_path = utils.unique_output_path(_service_discovery_dir(), zip_name)
 
     try:
+        archived: list[Path] = []
         with zipfile.ZipFile(zip_path, 'w', zipfile.ZIP_DEFLATED) as zf:
             for file_path in output_files:
                 if file_path.exists():
                     zf.write(file_path, file_path.name)
+                    archived.append(file_path)
             if report_text:
                 report_name = (
-                    f"{account_name}-service-discovery-report-{timestamp}.md"
+                    f"{safe_account}-service-discovery-report-{timestamp}.md"
                 )
                 zf.writestr(report_name, report_text)
 
+        # Sources are deleted only after the archive reads back with every file.
+        with zipfile.ZipFile(zip_path) as zf:
+            names = set(zf.namelist())
+            if zf.testzip() is not None or not {p.name for p in archived} <= names:
+                utils.log_warning(
+                    f"Archive {zip_path.name} failed verification; keeping the original files"
+                )
+                return zip_path
+
         # Remove individual files now that they are safely inside the zip
-        for file_path in output_files:
+        for file_path in archived:
             try:
                 file_path.unlink(missing_ok=True)
             except Exception as e:

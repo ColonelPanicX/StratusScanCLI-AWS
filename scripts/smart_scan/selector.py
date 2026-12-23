@@ -356,7 +356,7 @@ class SmartScanSelector:
         try:
             # Write into output/ alongside every other artifact, with the same
             # containment check the exporters use (CWE-73).
-            checklist_path = utils.get_output_filepath(filename)
+            checklist_path = utils.unique_output_path(utils.get_output_dir(), filename)
             with open(checklist_path, "w", encoding='utf-8') as f:
                 f.write("=" * 80 + "\n")
                 f.write(" " * 28 + "SMART SCAN CHECKLIST\n")

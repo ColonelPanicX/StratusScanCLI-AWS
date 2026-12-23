@@ -539,7 +539,8 @@ def write_skip_marker(account_name, suffix, rows):
         utils.neutralize_formula_cells(ws)
     wb.save(output_path)
     utils.secure_output_file(output_path)
-    return output_path
+    # Delivered to S3 and listed in the run manifest like any other export.
+    return utils.finalize_custom_export(str(output_path), 0, marker=True)
 
 
 def write_permission_skip_marker(account_name, error_code, error_message):
@@ -699,7 +700,8 @@ def create_excel_report(billing_data, account_name, date_suffix, sp_result=None)
         account_name,
         "billing",
         date_suffix,
-        datetime.datetime.now().strftime("%m.%d.%Y")
+        datetime.datetime.now().strftime("%m.%d.%Y"),
+        fmt="xlsx",  # always an openpyxl workbook, whatever output_settings.format says
     )
 
     # Get the full output path
@@ -714,8 +716,12 @@ def create_excel_report(billing_data, account_name, date_suffix, sp_result=None)
         utils.neutralize_formula_cells(ws)
     wb.save(output_path)
     utils.secure_output_file(output_path)
-    print(f"Excel report saved as: {output_path}")
-    return output_path
+    final_location = utils.finalize_custom_export(
+        str(output_path), sum(len(months) for months in billing_data.values())
+        if isinstance(billing_data, dict) else 0,
+    )
+    print(f"Excel report saved as: {final_location}")
+    return final_location
 
 def main():
     """

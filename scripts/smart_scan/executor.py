@@ -5,12 +5,14 @@ Executes multiple export scripts sequentially with progress tracking,
 error handling, and result aggregation.
 """
 
+import contextlib
 import os
 import subprocess
 import sys
+import tempfile
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Optional
@@ -36,6 +38,9 @@ class ExecutionResult:
     error_message: Optional[str] = None
     # Full stderr content for persistence/diagnostics (console display is truncated)
     full_error_message: Optional[str] = None
+    # Every local file this run delivered, read from the run manifest: workbooks,
+    # CSVs, and the FAILED marker of a partly failed exporter (#328).
+    output_files: list[str] = field(default_factory=list)
 
     @property
     def duration_formatted(self) -> str:
@@ -143,6 +148,12 @@ class ScriptExecutor:
         env["STRATUSSCAN_AUTO_RUN"] = "1"
         if self.regions:
             env["STRATUSSCAN_REGIONS"] = ",".join(self.regions)
+        # The exporter reports what it delivered through the run manifest; that,
+        # not a glob of output/, decides which files belong to this run (#328).
+        manifest_path, own_manifest = self._manifest_for_run(env)
+        manifest_offset = utils.manifest_size(manifest_path)
+        env["STRATUSSCAN_RUN_MANIFEST"] = manifest_path
+        env["STRATUSSCAN_CURRENT_EXPORTER"] = script_name
 
         stdout_lines: list[str] = []
         stderr_lines: list[str] = []
@@ -217,6 +228,14 @@ class ScriptExecutor:
             end_time = datetime.now()
             duration = (end_time - start_time).total_seconds()
             success = return_code == 0 and not timed_out
+            manifest_records = utils.read_run_manifest(manifest_path, manifest_offset)
+            if own_manifest:
+                with contextlib.suppress(OSError):
+                    os.remove(manifest_path)
+            output_files = [
+                f for f in utils.manifest_output_files(manifest_records, script_name)
+                if not f.startswith("s3://") and Path(f).exists()
+            ]
 
             if timed_out:
                 utils.log_error(f"✗ {script_name} timed out after 30 minutes", None)
@@ -228,9 +247,17 @@ class ScriptExecutor:
                     duration_seconds=duration,
                     return_code=-1,
                     error_message="Execution timed out (30 minutes)",
+                    output_files=output_files,
                 )
 
-            output_file = self._find_output_file(script_name, pre_run_files)
+            # Primary file: the first workbook or CSV the exporter reported (not
+            # its FAILED marker). Only an exporter that reported nothing to the
+            # manifest falls back to looking at new files in output/.
+            output_file = next(
+                (f for f in output_files if not Path(f).name.endswith(".txt")), None
+            )
+            if output_file is None and not manifest_records:
+                output_file = self._find_output_file(script_name, pre_run_files)
 
             # Build error context: prefer stderr, fall back to last 20 stdout lines
             full_error = (
@@ -278,6 +305,7 @@ class ScriptExecutor:
                 output_file=output_file,
                 error_message=error_message,
                 full_error_message=full_error_message,
+                output_files=output_files,
             )
 
         except Exception as e:
@@ -294,6 +322,21 @@ class ScriptExecutor:
                 error_message=str(e),
             )
 
+    @staticmethod
+    def _manifest_for_run(env: dict) -> tuple:
+        """
+        Manifest file the child will append to: the caller's own
+        ``STRATUSSCAN_RUN_MANIFEST`` when set (records after a byte offset are
+        this child's), else a private temporary file. Returns
+        ``(path, created_here)``.
+        """
+        existing = env.get("STRATUSSCAN_RUN_MANIFEST", "").strip()
+        if existing:
+            return existing, False
+        fd, path = tempfile.mkstemp(prefix="stratusscan-manifest-", suffix=".jsonl")
+        os.close(fd)
+        return path, True
+
     def _snapshot_output_files(self) -> tuple:
         """
         Capture the current set of xlsx file paths and the snapshot epoch time.
@@ -304,7 +347,7 @@ class ScriptExecutor:
         try:
             output_dir = utils.get_output_dir()
             snapshot_time = time.time()
-            return ({str(p) for p in output_dir.glob("*.xlsx")}, snapshot_time)
+            return ({str(p) for pat in ("*.xlsx", "*.csv") for p in output_dir.glob(pat)}, snapshot_time)
         except Exception as e:
             utils.log_debug(f"Output snapshot failed: {e}")
             return (set(), 0.0)
@@ -323,7 +366,7 @@ class ScriptExecutor:
         """
         try:
             output_dir = utils.get_output_dir()
-            xlsx_files = list(output_dir.glob("*.xlsx"))
+            xlsx_files = [p for pat in ("*.xlsx", "*.csv") for p in output_dir.glob(pat)]
 
             if not xlsx_files:
                 return None
@@ -527,6 +570,7 @@ class ScriptExecutor:
                     result.duration_seconds,
                     script=script_name,
                     output_file=result.output_file,
+                    output_files=result.output_files,
                 )
 
             # Brief pause between scripts
@@ -573,7 +617,7 @@ class ScriptExecutor:
             filename = f"smart-scan-execution-log-{timestamp}.txt"
 
         try:
-            log_path = utils.get_output_filepath(filename)
+            log_path = utils.unique_output_path(utils.get_output_dir(), filename)
             with open(log_path, "w", encoding='utf-8') as f:
                 f.write("=" * 80 + "\n")
                 f.write(" " * 26 + "SMART SCAN EXECUTION LOG\n")

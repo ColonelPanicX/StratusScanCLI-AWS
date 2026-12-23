@@ -392,8 +392,13 @@ def create_output_archive(account_name):
 
         # Create filename with current date
         current_date = datetime.datetime.now().strftime("%m.%d.%Y")
-        zip_filename = f"{account_name}-export-{current_date}.zip"
-        zip_path = Path(__file__).parent / zip_filename
+        # Sanitized like every other output name, and a same-day rerun gets -v2
+        # instead of replacing the first archive (#328).
+        zip_path = utils.unique_output_path(
+            Path(__file__).parent,
+            f"{utils.sanitize_filename_component(account_name)}-export-{current_date}.zip",
+        )
+        zip_filename = zip_path.name
 
         # Create the zip file
         print(f"Creating archive: {zip_filename}")

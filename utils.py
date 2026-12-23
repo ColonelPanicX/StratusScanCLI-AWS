@@ -28,6 +28,7 @@ Features:
 import contextlib
 import datetime
 import functools
+import glob
 import importlib
 import json
 import logging
@@ -221,10 +222,12 @@ def setup_logging(script_name: str = "stratusscan", log_to_file: bool = True) ->
             # Generate timestamp for log filename: MM.DD.YYYY-HHMM
             timestamp = datetime.datetime.now().strftime("%m.%d.%Y-%H%M")
             log_filename = f"logs-{script_name}-{timestamp}.log"
-            log_filepath = logs_dir / log_filename
+            # Two runs of one exporter in the same minute keep both logs (-v2),
+            # and append mode never truncates a file another process holds (#328).
+            log_filepath = unique_output_path(logs_dir, log_filename)
 
             # File handler
-            file_handler = logging.FileHandler(log_filepath, mode='w', encoding='utf-8')
+            file_handler = logging.FileHandler(log_filepath, mode='a', encoding='utf-8')
             file_handler.setLevel(logging.DEBUG)
             file_handler.setFormatter(file_formatter)
             logger.addHandler(file_handler)
@@ -1110,11 +1113,24 @@ def create_export_filename(
         base_filename = f"{account_name}-{resource_type}-export-{current_date}{ext}"
 
     # Same-day overwrite protection: append -v2, -v3, etc. until the name is unique
+    # A multi-sheet CSV export writes ``<stem>-<sheet>.csv`` files, never
+    # ``<stem>.csv``, so for CSV the name is also taken when any sibling of
+    # that shape exists (#328). S3 delivery keeps its own same-day guard: the
+    # local copy is deleted after upload, so only the bucket knows (see
+    # _put_without_overwrite).
     output_dir = get_output_dir()
+    stem = base_filename[: -len(ext)]
+
+    def _taken(name_stem: str) -> bool:
+        if (output_dir / f"{name_stem}{ext}").exists():
+            return True
+        return ext == ".csv" and any(
+            output_dir.glob(f"{glob.escape(name_stem)}-*{ext}")
+        )
+
     candidate = base_filename
     version = 2
-    while (output_dir / candidate).exists():
-        stem = base_filename[: -len(ext)]
+    while _taken(candidate[: -len(ext)]):
         candidate = f"{stem}-v{version}{ext}"
         version += 1
 
@@ -1239,6 +1255,71 @@ def _remove_failed_output(path: Any) -> None:
         )
 
 
+# ---------------------------------------------------------------------------
+# Excel cell limit (#328)
+# ---------------------------------------------------------------------------
+#
+# Excel stores at most 32,767 characters in a cell; openpyxl cuts anything
+# longer and only warns. The cut is stated in the workbook so a reader never
+# mistakes a clipped policy document or user-data blob for the whole value.
+
+EXCEL_CELL_LIMIT = 32767
+TRUNCATION_SHEET_NAME = "Truncated Cells"
+
+
+def limit_cell_lengths(df, sheet_name: str = "Data"):
+    """
+    Return ``(df, notes)``: ``df`` with every string over the Excel cell limit
+    cut to fit and ending in a visible "[TRUNCATED: <n> characters in the
+    original]" tag, and ``notes`` listing each cell cut (sheet, column, row,
+    original length). The input frame is not modified; ``notes`` is empty when
+    nothing was long.
+    """
+    import pandas as pd
+
+    notes: list[dict[str, Any]] = []
+    out = df
+    for col in df.columns:
+        series = df[col]
+        if not (pd.api.types.is_object_dtype(series) or pd.api.types.is_string_dtype(series)):
+            continue
+        lengths = series.map(lambda v: len(v) if isinstance(v, str) else 0)
+        too_long = lengths > EXCEL_CELL_LIMIT
+        if not too_long.any():
+            continue
+        if out is df:
+            out = df.copy()
+
+        def _cut(value: str) -> str:
+            tag = f" ...[TRUNCATED: {len(value)} characters in the original]"
+            return value[: EXCEL_CELL_LIMIT - len(tag)] + tag
+
+        out[col] = series.map(
+            lambda v: _cut(v) if isinstance(v, str) and len(v) > EXCEL_CELL_LIMIT else v
+        )
+        for pos in [i for i, flag in enumerate(too_long.tolist()) if flag]:
+            notes.append({
+                "Sheet": sheet_name,
+                "Column": str(col),
+                "Row": pos + 2,  # row 1 is the header
+                "Original Length": int(lengths.iloc[pos]),
+            })
+    return out, notes
+
+
+def _write_truncation_sheet(writer, notes: list[dict[str, Any]]) -> None:
+    """Add the "Truncated Cells" sheet to an open ExcelWriter when anything was cut."""
+    if not notes:
+        return
+    import pandas as pd
+
+    pd.DataFrame(notes).to_excel(writer, sheet_name=TRUNCATION_SHEET_NAME, index=False)
+    logging.getLogger("stratusscan").warning(
+        "%d cell(s) exceeded Excel's %d-character limit and were truncated; "
+        "see the '%s' sheet.", len(notes), EXCEL_CELL_LIMIT, TRUNCATION_SHEET_NAME,
+    )
+
+
 def _adjust_column_widths(worksheet, df) -> None:
     """Set Excel column widths to fit content (max 50 chars)."""
     from openpyxl.utils import get_column_letter
@@ -1300,6 +1381,7 @@ def save_dataframe_to_excel(df, filename: str, sheet_name: str = "Data", auto_ad
             return _finalize_export(str(output_path), rows)
 
         # --- xlsx path ---
+        df, truncated = limit_cell_lengths(df, sheet_name)
         # Ensure the output directory exists
         output_path = get_output_filepath(filename)
         os.makedirs(os.path.dirname(output_path), exist_ok=True)
@@ -1316,6 +1398,7 @@ def save_dataframe_to_excel(df, filename: str, sheet_name: str = "Data", auto_ad
                 # Auto-adjust column widths (skip if DataFrame is empty)
                 if auto_adjust_columns and not df.empty:
                     _adjust_column_widths(worksheet, df)
+                _write_truncation_sheet(writer, truncated)
         except Exception:
             _remove_failed_output(output_path)
             raise
@@ -1399,7 +1482,9 @@ def save_multiple_dataframes_to_excel(dataframes_dict: dict[str, Any], filename:
             first = delivered[0] if delivered else None
             # One manifest line for the whole multi-sheet export (first CSV as the
             # representative file), with per-sheet counts preserved.
-            _record_run_manifest(filename, total_rows, "written", first, sheets)
+            _record_run_manifest(
+                filename, total_rows, "written", first, sheets, files=delivered
+            )
             return first
 
         # --- xlsx path ---
@@ -1420,6 +1505,12 @@ def save_multiple_dataframes_to_excel(dataframes_dict: dict[str, Any], filename:
                 safe = f"{base} ({n})"
             sanitized_dict[safe] = df
         dataframes_dict = sanitized_dict
+        truncated: list[dict[str, Any]] = []
+        for sheet_name in list(dataframes_dict):
+            dataframes_dict[sheet_name], sheet_notes = limit_cell_lengths(
+                dataframes_dict[sheet_name], sheet_name
+            )
+            truncated.extend(sheet_notes)
 
         # Create Excel writer using context manager to ensure proper close/save.
         # ExcelWriter saves on exit even when the block raises, so a failed save
@@ -1434,6 +1525,7 @@ def save_multiple_dataframes_to_excel(dataframes_dict: dict[str, Any], filename:
                     # Auto-adjust column widths (skip if DataFrame is empty)
                     if not df.empty:
                         _adjust_column_widths(writer.sheets[sheet_name], df)
+                _write_truncation_sheet(writer, truncated)
         except Exception:
             _remove_failed_output(output_path)
             raise
@@ -1560,6 +1652,72 @@ def _build_s3_key(prefix: str, local_path: str) -> str:
     return f"{prefix}{name}"
 
 
+_S3_KEY_VERSION_RE = re.compile(r"^(?P<root>.*?)(?:-v(?P<n>\d+))?(?P<ext>\.[^./]+)?$")
+_s3_conditional_local = threading.local()
+_S3_MAX_KEY_VERSIONS = 1000
+_S3_CONFLICT_RETRIES = 3
+
+
+def _next_s3_key(key: str) -> str:
+    """``x.xlsx`` -> ``x-v2.xlsx``; ``x-v2.xlsx`` -> ``x-v3.xlsx`` (same scheme as local names)."""
+    m = _S3_KEY_VERSION_RE.match(key)
+    assert m is not None  # every string matches: both groups are optional
+    n = int(m.group("n")) + 1 if m.group("n") else 2
+    return f"{m.group('root')}-v{n}{m.group('ext') or ''}"
+
+
+def _add_if_none_match(request: Any, **_kwargs: Any) -> None:
+    """botocore ``before-sign`` handler: make the PutObject in flight conditional."""
+    if getattr(_s3_conditional_local, "active", False):
+        request.headers["If-None-Match"] = "*"
+
+
+def _put_without_overwrite(client: BaseClient, local_path: str, bucket: str, key: str) -> str:
+    """
+    Upload a file to S3 under ``key``, or under the next free ``-vN`` key.
+
+    Uses a conditional PutObject (``If-None-Match: *``): S3 refuses with
+    ``412 Precondition Failed`` when the key already exists, so two runs on the
+    same day keep both objects (#328). It needs only ``s3:PutObject``, so the
+    write-only grant is enough. ``409 Conflict`` (a concurrent delete) is
+    retried on the same key. The header is injected with a botocore event
+    rather than the ``IfNoneMatch`` parameter so it also works on a botocore
+    that predates that parameter. A 412 is an expected answer, so it is kept
+    out of the failure ledger. PutObject, not upload_file, so the conditional
+    covers the whole object (no multipart path); limit 5 GiB per object.
+
+    Returns:
+        The key that was written.
+    """
+    client.meta.events.register(
+        "before-sign.s3.PutObject", _add_if_none_match, unique_id="stratusscan-if-none-match"
+    )
+    candidate = key
+    conflicts = 0
+    for _ in range(_S3_MAX_KEY_VERSIONS):
+        try:
+            _s3_conditional_local.active = True
+            try:
+                with suppress_failure_ledger(), open(local_path, "rb") as fh:
+                    client.put_object(Bucket=bucket, Key=candidate, Body=fh)
+            finally:
+                _s3_conditional_local.active = False
+            return candidate
+        except botocore.exceptions.ClientError as e:
+            status = e.response.get("ResponseMetadata", {}).get("HTTPStatusCode")
+            code = e.response.get("Error", {}).get("Code")
+            if status == 412 or code == "PreconditionFailed":
+                candidate = _next_s3_key(candidate)
+                continue
+            if (status == 409 or code == "ConditionalRequestConflict") and (
+                conflicts < _S3_CONFLICT_RETRIES
+            ):
+                conflicts += 1
+                continue
+            raise
+    raise RuntimeError(f"no free S3 key after {_S3_MAX_KEY_VERSIONS} versions of {key}")
+
+
 def upload_to_s3(
     local_path: str,
     bucket: str,
@@ -1603,7 +1761,7 @@ def upload_to_s3(
     key = _build_s3_key(prefix, local_path)
     try:
         client = get_boto3_client("s3", region)
-        client.upload_file(local_path, bucket, key)
+        key = _put_without_overwrite(client, local_path, bucket, key)
     except Exception as e:
         log.error("S3 upload failed for %s -> s3://%s/%s: %s", local_path, bucket, key, e)
         log.error("Local file retained at: %s", local_path)
@@ -1765,6 +1923,7 @@ def _record_run_manifest(
     sheets: Optional[dict[str, int]] = None,
     denied_regions: Optional[list[str]] = None,
     failures: Optional[list[str]] = None,
+    files: Optional[list[str]] = None,
 ) -> None:
     """
     Append one record to the per-run manifest if STRATUSSCAN_RUN_MANIFEST is set.
@@ -1776,13 +1935,16 @@ def _record_run_manifest(
     Args:
         filename: The export filename (basename used as the resource hint).
         rows: Total asset/row count across all sheets.
-        status: "written", "empty", "policy_denied" or "failed".
+        status: "written", "empty", "policy_denied", "failed" or "marker".
         file_location: Final delivered location (local path or s3:// URI), or None.
         sheets: Optional per-sheet row counts.
         denied_regions: Regions skipped because an SCP explicitly denied them
             (status "policy_denied" records only; see :func:`is_scp_denied_error`).
         failures: Failed AWS calls or steps, one line each (status "failed"
             records only; written by the failure ledger, #324).
+        files: Every file this record delivered (a multi-sheet CSV export is
+            one file per sheet). Archives and bundles read the list from the
+            manifest instead of globbing the output folder (#328).
     """
     manifest_path = os.environ.get("STRATUSSCAN_RUN_MANIFEST", "").strip()
     if not manifest_path:
@@ -1805,6 +1967,8 @@ def _record_run_manifest(
             record["denied_regions"] = sorted(set(denied_regions))
         if failures:
             record["failures"] = list(failures)
+        if files:
+            record["files"] = list(files)
         # Append-only JSONL; concurrent appends are avoided because exporters
         # run sequentially, but a single write() of one line is atomic enough.
         with open(manifest_path, "a", encoding="utf-8") as fh:
@@ -1839,13 +2003,38 @@ def _finalize_export(
     ``s3://`` URI).
     """
     final = deliver_output(local_path)
-    _record_run_manifest(local_path, rows, "written", final, sheets)
+    _record_run_manifest(local_path, rows, "written", final, sheets, files=[final])
     return final
 
 
-def read_run_manifest(manifest_path: str) -> list[dict[str, Any]]:
+def finalize_custom_export(
+    local_path: str,
+    rows: int,
+    sheets: Optional[dict[str, int]] = None,
+    marker: bool = False,
+) -> str:
+    """
+    Deliver and record a file an exporter saved itself (not through
+    ``save_dataframe_to_excel``), so it reaches S3 and the run manifest like
+    every other export (#328). The caller must have neutralized formulas and
+    restricted permissions already. ``marker=True`` records a skip or failure
+    marker (kept in archives, never counted as data). Returns the final
+    location (local path or ``s3://`` URI).
+    """
+    if marker:
+        final = deliver_output(local_path)
+        _record_run_manifest(local_path, 0, "marker", final, files=[final])
+        return final
+    return _finalize_export(local_path, rows, sheets)
+
+
+def read_run_manifest(manifest_path: str, offset: int = 0) -> list[dict[str, Any]]:
     """
     Read a per-run manifest (JSONL) into a list of records.
+
+    ``offset`` is a byte position (see :func:`manifest_size`): only records
+    appended after it are returned, which is how one exporter's records are
+    separated from earlier ones in a shared manifest.
 
     Malformed lines are skipped. Returns an empty list if the file is missing.
     """
@@ -1853,18 +2042,70 @@ def read_run_manifest(manifest_path: str) -> list[dict[str, Any]]:
     if not manifest_path or not os.path.exists(manifest_path):
         return records
     try:
-        with open(manifest_path, encoding="utf-8") as fh:
-            for line in fh:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    records.append(json.loads(line))
-                except json.JSONDecodeError:
-                    continue
+        with open(manifest_path, "rb") as raw:
+            raw.seek(max(0, offset))
+            text = raw.read().decode("utf-8", errors="replace")
+        for line in text.splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                records.append(json.loads(line))
+            except json.JSONDecodeError:
+                continue
     except OSError as e:
         logging.getLogger("stratusscan").warning("Could not read run manifest %s: %s", manifest_path, e)
     return records
+
+
+def manifest_size(manifest_path: str) -> int:
+    """Current size in bytes of a manifest file (0 if missing); an ``offset`` for
+    :func:`read_run_manifest` that selects what is appended after this call."""
+    try:
+        return os.path.getsize(manifest_path)
+    except OSError:
+        return 0
+
+
+def manifest_output_files(
+    records: list[dict[str, Any]], exporter: Optional[str] = None
+) -> list[str]:
+    """
+    Every file the manifest records say were delivered, in order, without
+    duplicates: the workbook or CSVs of each ``written`` record and the FAILED
+    marker of each ``marker`` record. Includes partial output from an exporter
+    that later failed. ``exporter`` limits the list to one exporter script.
+    Entries may be ``s3://`` URIs; callers that archive local files filter them.
+    """
+    seen: set[str] = set()
+    out: list[str] = []
+    for rec in records:
+        if rec.get("status") not in ("written", "marker"):
+            continue
+        if exporter and rec.get("exporter") != exporter:
+            continue
+        for loc in rec.get("files") or ([rec["file"]] if rec.get("file") else []):
+            if loc and loc not in seen:
+                seen.add(loc)
+                out.append(loc)
+    return out
+
+
+def unique_output_path(directory: Any, filename: str) -> Path:
+    """
+    Return ``directory/filename``, or the same name with ``-v2``, ``-v3`` ...
+    before the extension when that file already exists, so a second run on the
+    same day never overwrites an archive. ``filename`` is contained to
+    ``directory`` (see :func:`contained_path`).
+    """
+    base = contained_path(Path(directory), filename)
+    root, ext = base.stem, base.suffix
+    candidate = base
+    version = 2
+    while candidate.exists():
+        candidate = base.with_name(f"{root}-v{version}{ext}")
+        version += 1
+    return candidate
 
 
 # Run-report status vocabulary (one per exporter attempted in a --run-all run).
@@ -1947,7 +2188,7 @@ def build_run_report_dataframe(
             for r in recs if r.get("status") == "policy_denied"
             for region in (r.get("denied_regions") or [])
         })
-        recs = [r for r in recs if r.get("status") != "policy_denied"]
+        recs = [r for r in recs if r.get("status") not in ("policy_denied", "marker")]
         # Failed AWS calls, saves or uploads recorded by the exporter's failure
         # ledger (#324). They fail the exporter even if it exited 0.
         failed_steps = [
@@ -4060,7 +4301,10 @@ def write_failure_marker(
     try:
         today = get_export_date()
         marker_name = f"{account_name}-{resource_type}-FAILED-{today}.txt"
-        marker_path = get_output_filepath(marker_name)
+        # A second marker on the same day is kept next to the first (-v2), not
+        # written over it (#328).
+        base_path = get_output_filepath(marker_name)
+        marker_path = unique_output_path(base_path.parent, base_path.name)
         lines = [
             f"{resource_type.upper()} EXPORT FAILED FOR ONE OR MORE SCOPES",
             f"Account: {account_name}",
@@ -4074,6 +4318,7 @@ def write_failure_marker(
         for scope, error in failed_scopes:
             lines.append(f"  - {scope}: {error}")
         marker_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        secure_output_file(marker_path)
         log_error(f"Wrote failure marker: {marker_path}")
         with _ledger_lock:
             _ledger_markers.append(str(marker_path))
@@ -4455,6 +4700,26 @@ def _ledger_resource_slug() -> str:
     return stem.replace("_", "-") or "export"
 
 
+def _deliver_failure_markers() -> None:
+    """
+    Deliver every FAILED marker this process wrote (to S3 with ``--output s3``,
+    else left in ``output/``) and list it in the run manifest, so a failed
+    exporter's marker reaches the same place as its workbook (#328). Runs after
+    the ledger has finished extending the marker. Never raises.
+    """
+    with _ledger_lock:
+        markers = list(_ledger_markers)
+        _ledger_markers.clear()
+    for path in markers:
+        try:
+            if not os.path.exists(path):
+                continue
+            final = deliver_output(path)
+            _record_run_manifest(path, 0, "marker", final, files=[final])
+        except Exception as e:  # noqa: BLE001
+            log_error(f"Could not deliver failure marker {path}", e)
+
+
 def flush_failure_ledger() -> bool:
     """
     Write what the ledger holds: a ``policy_denied`` manifest record for
@@ -4485,6 +4750,7 @@ def flush_failure_ledger() -> bool:
     if denied:
         _record_run_manifest(resource, 0, "policy_denied", None, denied_regions=denied)
     if not failures:
+        _deliver_failure_markers()
         return False
 
     scopes = []
@@ -4508,6 +4774,8 @@ def flush_failure_ledger() -> bool:
             log_error("Could not extend failure marker", e)
     if not appended:
         write_failure_marker(_ledger_marker_account(), resource, scopes)
+    # Markers first, so the "failed" record stays the last line of the manifest.
+    _deliver_failure_markers()
     _record_run_manifest(
         resource, 0, "failed", None,
         failures=[f"{scope}: {error}" for scope, error in scopes],

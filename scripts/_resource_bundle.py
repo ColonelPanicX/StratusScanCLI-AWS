@@ -15,12 +15,14 @@ themselves launched as subprocesses), so print() is intentional and allowed —
 the no-print rule in Issue #171 governs utils.py only.
 """
 
+import contextlib
 import os
 import subprocess
 import sys
+import tempfile
 import time
 import zipfile
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
 
@@ -113,6 +115,9 @@ class ScriptResult:
     duration_seconds: float
     output_file: Optional[str] = None
     error: Optional[str] = None
+    # Every local file the exporter reported to the run manifest, including the
+    # workbook and FAILED marker of a partly failed exporter (#328).
+    output_files: list[str] = field(default_factory=list)
 
 
 def run_script(
@@ -143,7 +148,28 @@ def run_script(
     env['STRATUSSCAN_REGIONS'] = ','.join(regions)
 
     pre = _snapshot_xlsx(output_dir)
+    # The exporter reports what it delivered through the run manifest; the zip
+    # takes its file list from there, not from a glob of output/ (#328).
+    manifest_path = env.get("STRATUSSCAN_RUN_MANIFEST", "").strip()
+    own_manifest = not manifest_path
+    if own_manifest:
+        fd, manifest_path = tempfile.mkstemp(prefix="stratusscan-manifest-", suffix=".jsonl")
+        os.close(fd)
+    manifest_offset = utils.manifest_size(manifest_path)
+    env["STRATUSSCAN_RUN_MANIFEST"] = manifest_path
+    env["STRATUSSCAN_CURRENT_EXPORTER"] = script_path.name
     start = time.time()
+
+    def _delivered_files() -> tuple[list[str], bool]:
+        records = utils.read_run_manifest(manifest_path, manifest_offset)
+        if own_manifest:
+            with contextlib.suppress(OSError):
+                os.remove(manifest_path)
+        files = [
+            f for f in utils.manifest_output_files(records, script_path.name)
+            if not f.startswith("s3://") and Path(f).exists()
+        ]
+        return files, bool(records)
 
     try:
         result = utils.run_subprocess_with_progress(
@@ -154,7 +180,12 @@ def run_script(
         )
         duration = time.time() - start
         success = result.returncode == 0
-        output_file = _detect_new_xlsx(output_dir, pre) if success else None
+        output_files, reported = _delivered_files()
+        output_file = next((f for f in output_files if not f.endswith(".txt")), None)
+        if output_file is None and success and not reported:
+            # An exporter that never wrote to the manifest: newest new workbook.
+            output_file = _detect_new_xlsx(output_dir, pre)
+            output_files = [output_file] if output_file else []
 
         if success:
             utils.log_success(
@@ -172,6 +203,7 @@ def run_script(
             duration_seconds=duration,
             output_file=output_file,
             error=None if success else f"Exit code {result.returncode}",
+            output_files=output_files,
         )
 
     except subprocess.TimeoutExpired:
@@ -183,6 +215,7 @@ def run_script(
             success=False,
             duration_seconds=duration,
             error="Timed out (30 min)",
+            output_files=_delivered_files()[0],
         )
 
     except Exception as e:
@@ -194,6 +227,7 @@ def run_script(
             success=False,
             duration_seconds=duration,
             error=str(e),
+            output_files=_delivered_files()[0],
         )
 
 
@@ -208,26 +242,17 @@ def create_zip_archive(
     output_dir: Path,
 ) -> Optional[Path]:
     """Zip all successful export files into a single archive."""
-    valid = [f for f in output_files if f and Path(f).exists()]
+    valid = list(dict.fromkeys(f for f in output_files if f and Path(f).exists()))
     if not valid:
         utils.log_error("No output files to archive")
         return None
 
     date = utils.get_export_date()
-    zip_name = f"{account_name}-{slug}-all-export-{date}.zip"
-    zip_path = output_dir / zip_name
-
-    # Avoid overwriting an existing archive from the same day
-    if zip_path.exists():
-        v = 2
-        while True:
-            candidate = output_dir / (
-                f"{account_name}-{slug}-all-export-{date}-v{v}.zip"
-            )
-            if not candidate.exists():
-                zip_path = candidate
-                break
-            v += 1
+    safe_account = utils.sanitize_filename_component(account_name)
+    # Same-day reruns get -v2, -v3 ...; the name is contained to output_dir.
+    zip_path = utils.unique_output_path(
+        output_dir, f"{safe_account}-{slug}-all-export-{date}.zip"
+    )
 
     try:
         with zipfile.ZipFile(zip_path, 'w', zipfile.ZIP_DEFLATED) as zf:
@@ -378,7 +403,7 @@ def run_bundle(
         results.append(r)
 
     # ── Archive ───────────────────────────────────────────────────────────
-    output_files = [r.output_file for r in results if r.output_file]
+    output_files = [f for r in results for f in r.output_files]
     zip_path: Optional[Path] = None
 
     if output_files:
