@@ -42,22 +42,6 @@ except ImportError:
         print("ERROR: Could not import the utils module. Make sure utils.py is in the StratusScan directory.")
         sys.exit(1)
 args = utils.parse_script_args("Export Compute Optimizer recommendations to Excel")
-@utils.aws_error_handler("Getting available regions", default_return=[
-    'us-east-1', 'us-east-2', 'us-west-1', 'us-west-2',
-    'ca-central-1', 'eu-west-1', 'eu-west-2', 'eu-central-1',
-    'ap-southeast-1', 'ap-southeast-2', 'ap-northeast-1', 'ap-south-1'
-])
-def get_all_regions():
-    """
-    Get a list of all available AWS regions.
-
-    Returns:
-        list: List of region names
-    """
-    ec2_client = utils.get_boto3_client('ec2')
-    regions = [region['RegionName'] for region in ec2_client.describe_regions()['Regions']]
-    return regions
-
 @utils.aws_error_handler("Checking Compute Optimizer availability", default_return=False)
 def check_compute_optimizer_availability(region):
     """
@@ -654,9 +638,13 @@ def export_recommendations_to_excel(all_recommendations, account_name):
         print("Error exporting recommendations to Excel.")
         return None
 
-def get_recommendations_for_all_regions() -> tuple[dict[str, list], list[tuple[str, str]]]:
+def get_recommendations_for_all_regions(regions: list[str]) -> tuple[dict[str, list], list[tuple[str, str]]]:
     """
-    Get Compute Optimizer recommendations for all supported regions.
+    Get Compute Optimizer recommendations for the requested regions.
+
+    Args:
+        regions: Regions from ``utils.prompt_region_selection()`` (flags, env or
+            menu). The scan covers exactly these; no region list of its own.
 
     Runs each of the five recommendation types (EC2, ASG, EBS, Lambda, ECS)
     as its own scope collector via ``scan_regions_concurrent(...,
@@ -681,9 +669,7 @@ def get_recommendations_for_all_regions() -> tuple[dict[str, list], list[tuple[s
         'ECS': []
     }
 
-    # Get all available regions
-    regions = get_all_regions()
-    print(f"Found {len(regions)} AWS regions.")
+    print(f"Scanning {len(regions)} requested AWS region(s).")
 
     # Determine which regions have Compute Optimizer active. A region that
     # is simply not enrolled is not a collection failure, so this gating
@@ -784,7 +770,12 @@ def main():
         # rather than silently collapsed into "no recommendations".
         print("\nGetting AWS Compute Optimizer recommendations...")
         utils.log_info("Starting Compute Optimizer recommendations collection")
-        all_recommendations, failed_regions = get_recommendations_for_all_regions()
+        regions = utils.prompt_region_selection(service_name="Compute Optimizer")
+        if regions == 'back':
+            sys.exit(10)
+        if regions == 'exit':
+            sys.exit(11)
+        all_recommendations, failed_regions = get_recommendations_for_all_regions(regions)
 
         # Export whatever succeeded — a partial export is required even when
         # some regions failed (see the silent-collection-failure blast-radius

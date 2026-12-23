@@ -823,6 +823,10 @@ def main():
         # Prompt for region selection
         # Detect partition for region examples
         regions = utils.prompt_region_selection()
+        if regions == 'back':
+            sys.exit(10)
+        if regions == 'exit':
+            sys.exit(11)
 
         # STEP 1: Collect servers (primary scope — region failures must
         # propagate as failed_regions, never collapse into "empty"). See

@@ -1065,7 +1065,7 @@ def discover_services(
                 check_regions = [regions[0]]
 
             # Use concurrent scanning for regional services
-            if len(check_regions) > 1:
+            if config['regional'] or len(check_regions) > 1:
                 utils.log_info(f"[{progress:5.1f}%] Checking {service_name} across {len(check_regions)} regions...")
 
                 regional_counts = {}

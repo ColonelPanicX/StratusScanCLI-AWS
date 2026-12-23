@@ -490,6 +490,10 @@ def export_kms_data(account_id: str, account_name: str):
     print("\n" + "=" * 60)
     # Detect partition and set partition-aware example regions
     regions = utils.prompt_region_selection()
+    if regions == 'back':
+        sys.exit(10)
+    if regions == 'exit':
+        sys.exit(11)
     region_suffix = 'all'
     # Import pandas for DataFrame handling
     import pandas as pd

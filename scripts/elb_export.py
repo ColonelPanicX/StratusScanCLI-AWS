@@ -431,6 +431,14 @@ def main():
     import pandas as pd
 
     regions = utils.prompt_region_selection()
+
+    if regions == 'back':
+
+        sys.exit(10)
+
+    if regions == 'exit':
+
+        sys.exit(11)
     region_suffix = 'all'
 
     # Collect ELB data from all regions (Phase 4B: concurrent)

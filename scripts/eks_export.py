@@ -69,40 +69,6 @@ def get_account_info():
 
     return account_id, account_name
 
-def get_available_regions():
-    """
-    Get available regions for EKS in AWS for the current partition.
-
-    Tests each region to determine EKS availability.
-
-    Returns:
-        list: List of available regions where EKS is supported
-    """
-    # Get all regions for the current partition
-    partition = utils.detect_partition()
-    aws_regions = utils.get_partition_regions(partition, all_regions=True)
-    utils.log_info(f"Testing EKS availability in {len(aws_regions)} regions for partition {partition}")
-
-    available_regions = []
-
-    for region in aws_regions:
-        try:
-            # Test EKS availability by listing clusters
-            client = utils.get_boto3_client('eks', region_name=region)
-            client.list_clusters(maxResults=1)
-            available_regions.append(region)
-        except ClientError as e:
-            error_code = e.response['Error']['Code']
-            if error_code in ['UnauthorizedOperation', 'AccessDenied']:
-                # Service exists but we don't have permissions
-                available_regions.append(region)
-            # Skip regions where EKS is not available
-        except Exception:
-            # Skip regions where EKS is not available
-            continue
-
-    return available_regions if available_regions else aws_regions  # Fallback to all partition regions
-
 @utils.aws_error_handler("Collecting cluster details", default_return=None)
 def _build_cluster_row(client, cluster_name, region):
     """
@@ -775,12 +741,14 @@ def main():
         utils.log_info("Starting EKS cluster information collection from AWS...")
         print("====================================================================")
 
-        # Get available regions
-        available_regions = get_available_regions()
-
-        if not available_regions:
-            utils.log_error("No regions available for EKS. Exiting.")
-            return
+        # The regions requested (flags, STRATUSSCAN_REGIONS or menu) are the
+        # regions scanned; a region where EKS fails is a recorded failure, not
+        # silently dropped (#326).
+        available_regions = utils.prompt_region_selection(service_name="EKS")
+        if available_regions == 'back':
+            sys.exit(10)
+        if available_regions == 'exit':
+            sys.exit(11)
 
         utils.log_info(f"Will scan EKS clusters in regions: {', '.join(available_regions)}")
 

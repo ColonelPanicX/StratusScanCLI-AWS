@@ -1288,6 +1288,14 @@ def export_vpc_subnet_natgw_peering_info(account_id, account_name):
     resource_type = "vpc-all"
 
     regions = utils.prompt_region_selection()
+
+    if regions == 'back':
+
+        sys.exit(10)
+
+    if regions == 'exit':
+
+        sys.exit(11)
     region_suffix = 'all'
     # Get current date for file naming
     current_date = datetime.datetime.now().strftime("%m.%d.%Y")

@@ -524,6 +524,10 @@ def main():
         regions = utils.prompt_region_selection(
             service_name="Amazon Detective"
         )
+        if regions == 'back':
+            sys.exit(10)
+        if regions == 'exit':
+            sys.exit(11)
 
         utils.log_info(f"Will scan Detective in regions: {', '.join(regions)}")
 

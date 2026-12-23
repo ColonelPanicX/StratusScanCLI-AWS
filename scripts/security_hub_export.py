@@ -65,45 +65,6 @@ def get_account_info():
 
     return account_id, account_name
 
-def get_available_regions():
-    """
-    Get available regions for Security Hub in AWS.
-
-    Returns:
-        list: List of available regions
-    """
-    # Get regions from config or use defaults
-    _, config = utils.get_config()
-    default_regions = config.get('default_regions', ['us-east-1', 'us-west-2'])
-
-    # Check for resource preferences for Security Hub
-    resource_prefs = config.get('resource_preferences', {})
-    securityhub_prefs = resource_prefs.get('security_hub', {})
-    aws_regions = securityhub_prefs.get('regions', default_regions)
-
-    available_regions = []
-
-    for region in aws_regions:
-        # Validate region is a real AWS region
-        if not utils.is_aws_region(region):
-            utils.log_warning(f"Skipping invalid region: {region}")
-            continue
-
-        try:
-            # Test Security Hub availability
-            client = utils.get_boto3_client('securityhub', region_name=region)
-            client.describe_hub()
-            available_regions.append(region)
-        except ClientError as e:
-            error_code = e.response['Error']['Code']
-            if error_code != 'InvalidAccessException':  # Hub might not be enabled but service is available
-                available_regions.append(region)
-        except Exception:
-            # Skip regions where Security Hub is not available
-            continue
-
-    return available_regions if available_regions else aws_regions  # Fallback to configured regions
-
 def _build_finding_row(finding, region):
     """Build a single Security Hub finding export row from a get_findings item."""
     remediation = extract_remediation_info(finding)
@@ -528,12 +489,13 @@ def main():
         utils.log_info("Starting Security Hub information collection from AWS...")
         print("====================================================================")
 
-        # Get available regions
-        available_regions = get_available_regions()
-
-        if not available_regions:
-            utils.log_error("No regions available for Security Hub. Exiting.")
-            return
+        # The regions requested (flags, STRATUSSCAN_REGIONS or menu) are the
+        # regions scanned; config default_regions is not read here (#326).
+        available_regions = utils.prompt_region_selection(service_name="Security Hub")
+        if available_regions == 'back':
+            sys.exit(10)
+        if available_regions == 'exit':
+            sys.exit(11)
 
         utils.log_info(f"Will scan Security Hub in regions: {', '.join(available_regions)}")
 

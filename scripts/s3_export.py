@@ -169,12 +169,18 @@ def check_storage_lens_availability():
         utils.log_info("Will use standard object counting for metrics.")
         return False
 
-def get_latest_storage_lens_data(account_id):
+def get_latest_storage_lens_data(account_id, bucket_regions):
     """
-    Get the latest available Storage Lens data from AWS
+    Get the latest available Storage Lens / CloudWatch size data from AWS.
+
+    S3 daily storage metrics are published in the region of the bucket, so each
+    bucket is queried in its own region (#326, C-M15 / X-H11). Querying a fixed
+    list of default regions left every bucket elsewhere with no data.
 
     Args:
         account_id (str): AWS account ID
+        bucket_regions (dict): Bucket name -> region. Buckets whose region is
+            unknown are not queried (there is no valid region to ask).
 
     Returns:
         dict: Dictionary mapping bucket names to their metrics
@@ -193,90 +199,75 @@ def get_latest_storage_lens_data(account_id):
         if 'StorageLensConfigurationList' not in configurations or len(configurations['StorageLensConfigurationList']) == 0:
             return {}
 
-        # Try to get data from CloudWatch metrics in AWS
         latest_data = {}
 
         # Try to get data for yesterday (Storage Lens data is available the next day)
         today = datetime.datetime.now()
         yesterday = today - datetime.timedelta(days=1)
 
-        # Get list of all buckets (global S3 call)
-        s3_client = utils.get_boto3_client('s3')
-        all_bucket_names = [
-            bucket.get('Name') for bucket in s3_client.list_buckets().get('Buckets', [])
-            if bucket.get('Name')
-        ]
+        # Group buckets by their own region: one CloudWatch client per region.
+        buckets_by_region = {}
+        for bucket_name, region in bucket_regions.items():
+            if region and region != "unknown":
+                buckets_by_region.setdefault(region, []).append(bucket_name)
 
-        # Define function to collect metrics for a single region (Phase 4B)
         def collect_cloudwatch_metrics_for_region(region):
             region_data = {}
-            try:
-                cw_client = utils.get_boto3_client('cloudwatch', region_name=region)
+            cw_client = utils.get_boto3_client('cloudwatch', region_name=region)
 
-                for bucket_name in all_bucket_names:
-                    # Skip if we already have data for this bucket
-                    if bucket_name in latest_data:
-                        continue
+            for bucket_name in buckets_by_region[region]:
+                # Failures are recorded by the client hook (#324); one bucket's
+                # failure must not stop the others in the region.
+                try:
+                    size_response = cw_client.get_metric_statistics(
+                        Namespace='AWS/S3',
+                        MetricName='BucketSizeBytes',
+                        Dimensions=[
+                            {'Name': 'BucketName', 'Value': bucket_name},
+                            {'Name': 'StorageType', 'Value': 'StandardStorage'}
+                        ],
+                        StartTime=yesterday - datetime.timedelta(days=1),
+                        EndTime=today,
+                        Period=86400,
+                        Statistics=['Average']
+                    )
+                    objects_response = cw_client.get_metric_statistics(
+                        Namespace='AWS/S3',
+                        MetricName='NumberOfObjects',
+                        Dimensions=[
+                            {'Name': 'BucketName', 'Value': bucket_name},
+                            {'Name': 'StorageType', 'Value': 'AllStorageTypes'}
+                        ],
+                        StartTime=yesterday - datetime.timedelta(days=1),
+                        EndTime=today,
+                        Period=86400,
+                        Statistics=['Average']
+                    )
 
-                    try:
-                        # Get BucketSizeBytes metric
-                        size_response = cw_client.get_metric_statistics(
-                            Namespace='AWS/S3',
-                            MetricName='BucketSizeBytes',
-                            Dimensions=[
-                                {'Name': 'BucketName', 'Value': bucket_name},
-                                {'Name': 'StorageType', 'Value': 'StandardStorage'}
-                            ],
-                            StartTime=yesterday - datetime.timedelta(days=1),
-                            EndTime=today,
-                            Period=86400,
-                            Statistics=['Average']
-                        )
+                    # A metric with no datapoint stays None (missing), not 0.
+                    size_bytes = None
+                    obj_count = None
 
-                        # Get NumberOfObjects metric
-                        objects_response = cw_client.get_metric_statistics(
-                            Namespace='AWS/S3',
-                            MetricName='NumberOfObjects',
-                            Dimensions=[
-                                {'Name': 'BucketName', 'Value': bucket_name},
-                                {'Name': 'StorageType', 'Value': 'AllStorageTypes'}
-                            ],
-                            StartTime=yesterday - datetime.timedelta(days=1),
-                            EndTime=today,
-                            Period=86400,
-                            Statistics=['Average']
-                        )
+                    if size_response.get('Datapoints'):
+                        size_bytes = size_response['Datapoints'][0]['Average']
 
-                        # Process metrics if available
-                        # A metric with no datapoint stays None (missing), not 0.
-                        size_bytes = None
-                        obj_count = None
+                    if objects_response.get('Datapoints'):
+                        obj_count = int(objects_response['Datapoints'][0]['Average'])
 
-                        if size_response.get('Datapoints'):
-                            size_bytes = size_response['Datapoints'][0]['Average']
+                    if size_bytes is not None or obj_count is not None:
+                        region_data[bucket_name] = {
+                            'size_bytes': size_bytes,
+                            'object_count': obj_count
+                        }
 
-                        if objects_response.get('Datapoints'):
-                            obj_count = int(objects_response['Datapoints'][0]['Average'])
-
-                        if size_bytes is not None or obj_count is not None:
-                            region_data[bucket_name] = {
-                                'size_bytes': size_bytes,
-                                'object_count': obj_count
-                            }
-
-                    except Exception as e:
-                        utils.log_warning(f"Error getting metrics for bucket {bucket_name} in region {region}: {e}")
-                        continue
-
-            except Exception as e:
-                utils.log_warning(f"Error getting CloudWatch metrics in region {region}: {e}")
+                except Exception as e:
+                    utils.log_warning(f"Error getting metrics for bucket {bucket_name} in region {region}: {e}")
+                    continue
 
             return region_data
 
-        # Use concurrent region scanning for CloudWatch metrics (Phase 4B)
-        aws_regions = utils.get_aws_regions()
         region_results = utils.scan_regions_concurrent(
-            regions=aws_regions,
+            regions=list(buckets_by_region),
             scan_function=collect_cloudwatch_metrics_for_region,
             max_workers=2,
             show_progress=False  # Don't show progress for S3 metrics collection
@@ -421,7 +412,8 @@ def _build_bucket_row(bucket, region, storage_lens_data, standard_rate, account_
     }
 
 
-def get_s3_buckets_info(use_storage_lens=False, target_region=None, skip_size=False):
+def get_s3_buckets_info(use_storage_lens=False, target_region=None, skip_size=False,
+                        target_regions=None):
     """
     Collect information about S3 buckets across AWS regions or a specific AWS region.
 
@@ -437,6 +429,8 @@ def get_s3_buckets_info(use_storage_lens=False, target_region=None, skip_size=Fa
     Args:
         use_storage_lens (bool): Whether to try using Storage Lens for size metrics
         target_region (str): Specific AWS region to target or None for all AWS regions
+        target_regions (list): Several requested regions (STRATUSSCAN_REGIONS); a bucket
+            is kept when it lives in any of them. Ignored when ``target_region`` is set.
         skip_size (bool): Make no Storage Lens / CloudWatch size or count calls
 
     Returns:
@@ -464,10 +458,7 @@ def get_s3_buckets_info(use_storage_lens=False, target_region=None, skip_size=Fa
     if target_region and not utils.is_aws_region(target_region):
         utils.log_error(f"Invalid AWS region: {target_region}")
         return [], []
-
-    # Try to get Storage Lens data if requested
-    if use_storage_lens and not skip_size:
-        storage_lens_data = get_latest_storage_lens_data(account_id)
+    wanted_regions = {target_region} if target_region else set(target_regions or [])
 
     # Get the list of all buckets. Not guarded here — a failure must propagate
     # (see docstring) rather than be swallowed into an empty result.
@@ -495,18 +486,27 @@ def get_s3_buckets_info(use_storage_lens=False, target_region=None, skip_size=Fa
                 "bucket region could not be read; bucket kept with Region 'Unreadable'",
             )
             buckets_to_process.append(bucket)
-        elif target_region:
-            # Only include buckets in the specified AWS region
-            if region == target_region:
+        elif wanted_regions:
+            # Only include buckets in the requested AWS region(s)
+            if region in wanted_regions:
                 buckets_to_process.append(bucket)
         else:
             # For all regions, check if bucket is in any AWS region
             if utils.is_aws_region(region):
                 buckets_to_process.append(bucket)
 
+    # Size data is read from each bucket's own region, so it needs the regions
+    # resolved above.
+    if use_storage_lens and not skip_size:
+        storage_lens_data = get_latest_storage_lens_data(
+            account_id,
+            {b.get('Name'): bucket_regions.get(b.get('Name')) for b in buckets_to_process},
+        )
+
     total_buckets = len(buckets_to_process)
     utils.log_info(f"Found {total_buckets} S3 buckets" +
-          (f" in AWS region {target_region}" if target_region else " across all AWS regions") +
+          (f" in AWS region(s) {', '.join(sorted(wanted_regions))}" if wanted_regions
+           else " across all AWS regions") +
           ". Gathering details for each bucket...")
 
     # Process each bucket. One malformed bucket must not discard every other
@@ -710,9 +710,14 @@ def main():
         example_regions = "us-east-1, us-west-1, us-west-2, eu-west-1"
 
     # Set target_region based on command line argument if provided
+    target_regions = None
     if os.environ.get('STRATUSSCAN_AUTO_RUN') == '1':
-        # Orchestrator/CI mode — S3 is global, always scan all regions
-        target_region = None
+        # Orchestrator/CI mode. The buckets of the requested regions
+        # (STRATUSSCAN_REGIONS) are exported; with none requested, all of them.
+        # Clearing the request here exported buckets outside it (#326, X-H15).
+        requested = utils.get_auto_regions()
+        target_region = requested[0] if requested and len(requested) == 1 else None
+        target_regions = requested if requested and len(requested) > 1 else None
     elif args.region:
         target_region = args.region if args.region.lower() != 'all' else None
     elif args.non_interactive:
@@ -770,6 +775,7 @@ def main():
     # Get information about S3 buckets in AWS
     buckets_info, failed_buckets = get_s3_buckets_info(
         use_storage_lens=use_storage_lens, target_region=target_region,
+        target_regions=target_regions,
         skip_size=args.skip_size,
     )
 
@@ -786,10 +792,11 @@ def main():
               (f" in AWS region {target_region}." if target_region else " across all AWS regions."))
 
         # Export the data to the selected format
+        region_label = target_region or ('selected-regions' if target_regions else None)
         if args.format == 'xlsx':
-            output_file = export_to_excel(buckets_info, account_name, target_region)
+            output_file = export_to_excel(buckets_info, account_name, region_label)
         else:
-            output_file = export_to_csv(buckets_info, account_name, target_region)
+            output_file = export_to_csv(buckets_info, account_name, region_label)
 
         if output_file:
             utils.log_info("Export contains data from AWS region(s)")

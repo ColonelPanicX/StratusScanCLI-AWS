@@ -437,6 +437,16 @@ def prompt_multiselect(
         print(MSG_INVALID_SELECTION)
 
 
+def _menu_all_regions(partition: str) -> list[str]:
+    """
+    All regions of ``partition`` for an interactive menu. The operator sees the
+    error and can pick another option, so the failed lookup is not a gap in an
+    export and stays out of the ledger.
+    """
+    with suppress_failure_ledger():
+        return get_partition_regions(partition, all_regions=True)
+
+
 def prompt_region_selection(
     service_name: Optional[str] = None,
 ) -> Union[list[str], str]:
@@ -451,11 +461,14 @@ def prompt_region_selection(
         List[str] of selected region names, 'back', or 'exit'.
         Never calls sys.exit() directly.
     """
+    # STRATUSSCAN_REGIONS is a request for these regions, with or without
+    # AUTO_RUN: the regions requested are the regions scanned (#326).
+    auto_regions = get_auto_regions()
+    if auto_regions:
+        return auto_regions
+
     # Automation mode: bypass interactive prompts when STRATUSSCAN_AUTO_RUN is set
     if is_auto_run():
-        auto_regions = get_auto_regions()
-        if auto_regions:
-            return auto_regions
         _partition = detect_partition()
         return get_partition_regions(_partition, all_regions=True)
 
@@ -496,13 +509,21 @@ def prompt_region_selection(
             return default_regions
 
         if choice == 2:
-            all_regions = get_partition_regions(partition, all_regions=True)
+            try:
+                all_regions = _menu_all_regions(partition)
+            except RegionEnumerationError as e:
+                print(f"\n{e}")
+                continue
             print(f"\nScanning all {len(all_regions)} available regions.")
             return all_regions
 
         if choice == 3:
             # Sub-list: let user pick one or more regions by number
-            available = get_partition_regions(partition, all_regions=True)
+            try:
+                available = _menu_all_regions(partition)
+            except RegionEnumerationError as e:
+                print(f"\n{e}")
+                continue
             while True:
                 print("\nAVAILABLE REGIONS")
                 print("=" * 64)
@@ -5788,6 +5809,10 @@ def get_service_disability_reason(service_name: str) -> Optional[str]:
 # ---------------------------------------------------------------------------
 
 
+class RegionEnumerationError(RuntimeError):
+    """The list of regions to scan could not be read (``ec2:DescribeRegions`` failed)."""
+
+
 def get_partition_regions(partition: str = "aws", all_regions: bool = False) -> list[str]:
     """
     Get available regions for a specific AWS partition.
@@ -5798,14 +5823,23 @@ def get_partition_regions(partition: str = "aws", all_regions: bool = False) -> 
 
     Returns:
         list: List of region names for the partition
+
+    Raises:
+        RegionEnumerationError: ``all_regions`` was requested and
+            ``ec2:DescribeRegions`` failed. The failure is recorded in the
+            failure ledger (#324, #326). A hard-coded shortlist is never
+            substituted: a partial scan must not look like a full one.
     """
     if partition == "aws-us-gov":
-        return _GOVCLOUD_DEFAULT_REGIONS
+        return list(_GOVCLOUD_DEFAULT_REGIONS)
     elif partition == "aws":
         if all_regions:
             try:
                 ec2 = get_boto3_client("ec2", region_name="us-east-1")
-                response = ec2.describe_regions(AllRegions=True)
+                # The call is recorded below under a scope that names the
+                # consequence, so the client's generic record is suppressed.
+                with suppress_failure_ledger():
+                    response = ec2.describe_regions(AllRegions=True)
                 regions = [
                     r["RegionName"]
                     for r in response["Regions"]
@@ -5813,18 +5847,23 @@ def get_partition_regions(partition: str = "aws", all_regions: bool = False) -> 
                 ]
                 return sorted(regions)
             except Exception as e:
-                logging.getLogger("stratusscan.utils").warning(
-                    "Could not query all regions from EC2, using default list: %s", e
+                record_collection_failure(
+                    "all-regions scan scope (ec2:DescribeRegions, partition aws)",
+                    f"could not list regions: {e}",
+                    "RegionEnumerationFailed",
                 )
-                return _DEFAULT_REGIONS
+                raise RegionEnumerationError(
+                    f"Could not list the regions of partition 'aws' (ec2:DescribeRegions failed: {e}). "
+                    "Pass explicit regions (--regions or STRATUSSCAN_REGIONS) or fix access."
+                ) from e
         else:
-            return _DEFAULT_REGIONS
+            return list(_DEFAULT_REGIONS)
     else:
         logging.getLogger("stratusscan.utils").error(
             "Unknown partition '%s' — cannot determine valid regions; returning commercial defaults",
             partition,
         )
-        return _DEFAULT_REGIONS
+        return list(_DEFAULT_REGIONS)
 
 
 def get_partition_default_region(partition: Optional[str] = None) -> str:
@@ -5849,26 +5888,30 @@ def get_partition_default_region(partition: Optional[str] = None) -> str:
 
 def get_default_regions(partition: Optional[str] = None) -> list[str]:
     """
-    Get the default AWS regions from configuration.
+    Get the default AWS regions, always inside one partition.
+
+    The configured ``default_regions`` are filtered to the caller's partition
+    (the ``partition`` argument, else the detected one). When none of them
+    belong to it, for example the commercial template config used in
+    GovCloud, the partition's own defaults are returned instead (#326).
 
     Args:
-        partition: Optional partition to filter regions ('aws' or 'aws-us-gov')
-                  If not provided, uses regions from config.json or auto-detects
+        partition: Optional partition ('aws' or 'aws-us-gov'); detected when omitted
 
     Returns:
         list: List of default AWS region names
     """
-    if partition:
-        return get_partition_regions(partition)
+    if not partition:
+        partition = detect_partition()
 
     _, cfg = get_config()
-    config_regions = cfg.get("default_regions", _DEFAULT_REGIONS)
-
-    if config_regions:
-        detected_partition = detect_partition(config_regions[0])
-        return [r for r in config_regions if detect_partition(r) == detected_partition]
-
-    return config_regions
+    config_regions = cfg.get("default_regions") or []
+    in_partition = [
+        r for r in config_regions if isinstance(r, str) and detect_partition(r) == partition
+    ]
+    if in_partition:
+        return in_partition
+    return get_partition_regions(partition)
 
 
 def get_partition_default_regions(partition: Optional[str] = None) -> list[str]:

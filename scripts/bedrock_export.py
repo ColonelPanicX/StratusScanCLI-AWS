@@ -732,6 +732,10 @@ def main():
 
     # Detect partition for region examples
     regions = utils.prompt_region_selection()
+    if regions == 'back':
+        sys.exit(10)
+    if regions == 'exit':
+        sys.exit(11)
     # Collect data
     print("\nCollecting Amazon Bedrock data...")
 

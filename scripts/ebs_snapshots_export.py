@@ -260,6 +260,14 @@ def main():
 
         regions = utils.prompt_region_selection()
 
+        if regions == 'back':
+
+            sys.exit(10)
+
+        if regions == 'exit':
+
+            sys.exit(11)
+
         # Collect snapshot data from all specified AWS regions (Phase 4B: concurrent)
         utils.log_info("Collecting EBS snapshot data from all regions...")
 

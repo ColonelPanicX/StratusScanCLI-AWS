@@ -764,6 +764,10 @@ def main():
 
     # Detect partition and set partition-aware example regions
     regions = utils.prompt_region_selection()
+    if regions == 'back':
+        sys.exit(10)
+    if regions == 'exit':
+        sys.exit(11)
     # Initialize data collection list
     all_rds_instances = []
 

@@ -371,6 +371,10 @@ def export_cloudwatch_data(account_id: str, account_name: str):
     """
     # Detect partition for region examples
     regions = utils.prompt_region_selection()
+    if regions == 'back':
+        sys.exit(10)
+    if regions == 'exit':
+        sys.exit(11)
     region_suffix = 'all'
     # Import pandas for DataFrame handling
     import pandas as pd

@@ -238,6 +238,14 @@ def main():
                 sys.exit(0)
 
         regions = utils.prompt_region_selection()
+
+        if regions == 'back':
+
+            sys.exit(10)
+
+        if regions == 'exit':
+
+            sys.exit(11)
         region_suffix = 'all'
 
         # Collect NACL data from all specified AWS regions (Phase 4B: concurrent)

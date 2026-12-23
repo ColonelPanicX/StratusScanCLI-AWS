@@ -74,26 +74,6 @@ def get_account_info():
 
     return account_id, account_name
 
-@utils.aws_error_handler("Getting AWS regions", default_return=[
-    'us-east-1', 'us-east-2', 'us-west-1', 'us-west-2',
-    'ca-central-1', 'eu-west-1', 'eu-west-2', 'eu-central-1',
-    'ap-southeast-1', 'ap-southeast-2', 'ap-northeast-1', 'ap-south-1',
-    'sa-east-1'
-])
-def get_all_regions():
-    """
-    Get a list of all available AWS regions.
-
-    Returns:
-        list: List of region names
-    """
-    # Create EC2 client to get regions
-    ec2_client = utils.get_boto3_client('ec2')
-
-    # Get all regions
-    regions = [region['RegionName'] for region in ec2_client.describe_regions()['Regions']]
-    return regions
-
 @utils.aws_error_handler("Getting task definition details", default_return={})
 def get_task_definition_details(ecs_client, task_definition_arn):
     """
@@ -680,6 +660,14 @@ def main():
         import pandas as pd
 
         regions = utils.prompt_region_selection()
+
+        if regions == 'back':
+
+            sys.exit(10)
+
+        if regions == 'exit':
+
+            sys.exit(11)
 
         # Primary scope: region failures must propagate as failed_regions,
         # never collapse into "empty" (see silent-collection-failure audit).

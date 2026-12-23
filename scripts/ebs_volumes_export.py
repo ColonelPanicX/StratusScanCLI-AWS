@@ -399,6 +399,14 @@ def main():
         utils.log_info(f"Found {len(all_regions)} AWS regions: {', '.join(all_regions)}")
 
         regions = utils.prompt_region_selection()
+
+        if regions == 'back':
+
+            sys.exit(10)
+
+        if regions == 'exit':
+
+            sys.exit(11)
         region_input = regions[0] if len(regions) == 1 else 'all'
 
         # Collect EBS volume data from all regions (Phase 4B: concurrent)

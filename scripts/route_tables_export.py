@@ -45,33 +45,6 @@ except ImportError:
         print("ERROR: Could not import the utils module. Make sure utils.py is in the StratusScan directory.")
         sys.exit(1)
 args = utils.parse_script_args("Export VPC route tables to Excel")
-def get_all_regions():
-    """Get list of all available AWS regions for the current partition."""
-    try:
-        # Detect partition and get ALL regions for that partition
-        partition = utils.detect_partition()
-        regions = utils.get_partition_regions(partition, all_regions=True)
-        utils.log_info(f"Retrieved {len(regions)} regions for partition {partition}")
-        return regions
-    except Exception as e:
-        utils.log_error("Error getting AWS regions", e)
-        # Fallback to default regions for the partition
-        partition = utils.detect_partition()
-        return utils.get_partition_regions(partition, all_regions=False)
-
-def is_valid_region(region_name):
-    """
-    Check if a region name is valid.
-
-    Args:
-        region_name (str): AWS region name
-
-    Returns:
-        bool: True if valid region, False otherwise
-    """
-    all_regions = get_all_regions()
-    return region_name in all_regions
-
 def get_vpc_tags(ec2_client, vpc_id):
     """
     Get tags for a VPC.
@@ -427,6 +400,10 @@ def main():
 
         # Detect partition and set partition-aware example regions
         regions = utils.prompt_region_selection()
+        if regions == 'back':
+            sys.exit(10)
+        if regions == 'exit':
+            sys.exit(11)
 
         output_file, failed_regions = export_route_tables(account_name, regions)
 
