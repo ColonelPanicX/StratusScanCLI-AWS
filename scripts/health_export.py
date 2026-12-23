@@ -79,26 +79,52 @@ def collect_health_events(region: str, time_filter: dict[str, Any]) -> list[dict
     return events
 
 
-@utils.aws_error_handler("Collecting event details", default_return={})
-def get_event_details(region: str, event_arn: str) -> dict[str, Any]:
-    """Get detailed information for a specific event."""
+# DescribeEventDetails accepts 1-10 event ARNs per call
+# (https://docs.aws.amazon.com/health/latest/APIReference/API_DescribeEventDetails.html).
+EVENT_DETAILS_BATCH_SIZE = 10
+
+
+def get_event_details_batch(region: str, event_arns: list[str]) -> tuple[list[dict[str, Any]], list[tuple[str, str]]]:
+    """Get event descriptions in batches of ``EVENT_DETAILS_BATCH_SIZE`` ARNs.
+
+    Returns ``(details, failures)``. ``details`` has one row per requested ARN, in
+    order; an ARN the API could not return, or whose call raised, has Description
+    'N/A'. ``failures`` is a list of ``(event_arn, reason)``: every ``failedSet``
+    entry and every ARN of a batch whose call raised is recorded in the failure
+    ledger and returned, never dropped.
+    """
     health = utils.get_boto3_client('health', region_name=region)
+    descriptions: dict[str, str] = {}
+    failures: list[tuple[str, str]] = []
 
-    try:
-        response = health.describe_event_details(eventArns=[event_arn])
+    for start in range(0, len(event_arns), EVENT_DETAILS_BATCH_SIZE):
+        batch = event_arns[start:start + EVENT_DETAILS_BATCH_SIZE]
+        try:
+            response = health.describe_event_details(eventArns=batch)
+        except Exception as e:
+            # The client hook already ledgered the call; the per-ARN failures
+            # make the affected events visible too.
+            reason = f"DescribeEventDetails call failed: {e}"
+            utils.log_warning(f"{reason} ({len(batch)} event(s))")
+            for arn in batch:
+                failures.append((arn, reason))
+                utils.record_collection_failure(f"health:DescribeEventDetails ({arn})", reason)
+            continue
 
-        if response.get('successfulSet'):
-            detail = response['successfulSet'][0]
-            event_detail = detail.get('eventDescription', {})
+        for item in response.get('successfulSet', []):
+            arn = item.get('event', {}).get('arn')
+            if arn:
+                descriptions[arn] = item.get('eventDescription', {}).get('latestDescription', 'N/A')
 
-            return {
-                'EventArn': event_arn,
-                'Description': event_detail.get('latestDescription', 'N/A'),
-            }
-    except Exception:
-        pass
+        for item in response.get('failedSet', []):
+            arn = item.get('eventArn', 'unknown')
+            reason = f"{item.get('errorName', 'Error')}: {item.get('errorMessage', '')}".strip()
+            utils.log_warning(f"Event details unavailable for {arn}: {reason}")
+            failures.append((arn, reason))
+            utils.record_collection_failure(f"health:DescribeEventDetails ({arn})", reason)
 
-    return {'EventArn': event_arn, 'Description': 'N/A'}
+    details = [{'EventArn': arn, 'Description': descriptions.get(arn, 'N/A')} for arn in event_arns]
+    return details, failures
 
 
 @utils.aws_error_handler("Collecting affected entities", default_return=[])
@@ -234,16 +260,19 @@ def _run_export(account_id: str, account_name: str) -> None:
 
     # Collect event details and affected entities
     event_details = []
+    detail_failures: list[tuple[str, str]] = []
     affected_entities = []
 
     if account_events:
         utils.log_info("Collecting event details and affected entities...")
+        event_details, detail_failures = get_event_details_batch(
+            region, [event['EventArn'] for event in account_events]
+        )
+        if detail_failures:
+            utils.log_warning(f"  Event details unavailable for {len(detail_failures)} event(s)")
+
         for idx, event in enumerate(account_events, 1):
             event_arn = event['EventArn']
-
-            # Get details
-            details = get_event_details(region, event_arn)
-            event_details.append(details)
 
             # Get affected entities
             entities = collect_affected_entities(region, event_arn)
@@ -283,7 +312,7 @@ def _run_export(account_id: str, account_name: str) -> None:
     summary_data.append({'Metric': 'Total Organizational Events', 'Value': len(org_events)})
     summary_data.append({'Metric': 'Total Affected Entities', 'Value': len(affected_entities)})
     summary_data.append({'Metric': 'Time Range', 'Value': time_desc})
-    summary_data.append({'Metric': 'Event Detail Coverage', 'Value': f'{len(event_details)} of {len(account_events)} account events'})
+    summary_data.append({'Metric': 'Event Detail Coverage', 'Value': f'{len(event_details) - len(detail_failures)} of {len(account_events)} account events'})
 
     if not df_account_events.empty:
         open_events = len(df_account_events[df_account_events['StatusCode'] == 'open'])
@@ -330,7 +359,7 @@ def _run_export(account_id: str, account_name: str) -> None:
         utils.with_coverage_notes(sheets, [
             ('Health endpoint Region', region_note or f'Called the {region} endpoint (active endpoint from the global DNS name; GovCloud has a single us-gov-west-1 endpoint).'),
             ('Time Range', f'Events whose start time falls in the {time_desc}; older events are not collected.'),
-            ('Event details and affected entities', 'Collected for every account event in the range; no cap.'),
+            ('Event details and affected entities', 'Collected for every account event in the range; no cap. Descriptions are read 10 events per call; an event the API cannot return shows N/A and is recorded as a failure.'),
             ('Organizational Events', 'Collected only when the account can call the organization-level Health APIs; see the log for the reason when this sheet is empty.'),
         ]),
         filename,

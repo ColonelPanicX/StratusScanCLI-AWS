@@ -244,6 +244,7 @@ def test_s3_auto_run_honors_requested_regions(monkeypatch):
     monkeypatch.setenv("STRATUSSCAN_AUTO_RUN", "1")
     monkeypatch.setenv("STRATUSSCAN_REGIONS", "eu-west-1,eu-central-1")
     s3 = MagicMock()
+    s3.can_paginate.return_value = False  # single-call listing path (#335)
     now = datetime.datetime.now()
     s3.list_buckets.return_value = {"Buckets": [
         {"Name": n, "CreationDate": now} for n in ("in-eu", "in-us", "in-fra")
