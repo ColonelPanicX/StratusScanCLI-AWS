@@ -543,6 +543,7 @@ def write_skip_marker(account_name, suffix, rows):
     output_path = utils.get_output_filepath(filename)
     os.makedirs(os.path.dirname(output_path), exist_ok=True)
     for ws in wb.worksheets:
+        utils.redact_worksheet(ws)
         utils.neutralize_formula_cells(ws)
     wb.save(output_path)
     utils.secure_output_file(output_path)
@@ -720,6 +721,7 @@ def create_excel_report(billing_data, account_name, date_suffix, sp_result=None)
 
     # Save the workbook. AWS text is stored as text, never as a formula (#320).
     for ws in wb.worksheets:
+        utils.redact_worksheet(ws)
         utils.neutralize_formula_cells(ws)
     wb.save(output_path)
     utils.secure_output_file(output_path)

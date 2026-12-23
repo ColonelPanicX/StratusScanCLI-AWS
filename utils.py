@@ -3558,6 +3558,29 @@ def redact_frame(df, mask: str = REDACTION_MASK):
     return out
 
 
+def redact_worksheet(worksheet, mask: str = REDACTION_MASK) -> int:
+    """
+    Mask secret values in every text cell of an openpyxl worksheet (#337).
+
+    The worksheet counterpart of :func:`redact_frame`, for exporters that build
+    a workbook by hand instead of going through the ``save_*`` helpers. Call it
+    before saving, next to ``neutralize_formula_cells``.
+
+    Returns:
+        Number of cells changed.
+    """
+    changed = 0
+    for row in worksheet.iter_rows():
+        for cell in row:
+            value = cell.value
+            if isinstance(value, str):
+                redacted = redact_sensitive_text(value, mask)
+                if redacted != value:
+                    cell.value = redacted
+                    changed += 1
+    return changed
+
+
 def sanitize_for_export(
     df,
     sensitive_patterns: Optional[list[str]] = None,

@@ -778,7 +778,7 @@ def export_to_excel(data, account_name, region_filter=None):
             import pandas as pd
             csv_filename = filename.replace('.xlsx', '.csv')
             csv_file = utils.get_output_filepath(csv_filename)
-            utils.neutralize_csv_frame(pd.DataFrame(data)).to_csv(csv_file, index=False)
+            utils.neutralize_csv_frame(utils.redact_frame(pd.DataFrame(data))).to_csv(csv_file, index=False)
             utils.secure_output_file(csv_file)
             utils.log_info(f"Exported to CSV instead: {csv_file}")
             return str(csv_file)

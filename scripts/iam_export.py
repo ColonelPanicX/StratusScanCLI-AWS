@@ -1699,20 +1699,8 @@ def _export_policies_to_excel(managed_policies, inline_policies, account_id, acc
         output_path = utils.save_multiple_dataframes_to_excel(data_frames, filename)
 
         if output_path:
-            # Neutralize formula-like cells
-            try:
-                from openpyxl import load_workbook
-
-                wb = load_workbook(output_path)
-
-                for ws in wb.worksheets:
-                    utils.neutralize_formula_cells(ws)
-                wb.save(output_path)
-                utils.secure_output_file(output_path)
-
-            except Exception as e:
-                utils.log_warning(f"Could not post-process workbook: {e}")
-
+            # save_multiple_dataframes_to_excel already neutralizes formulas and
+            # secures the file; reloading here broke under --output s3 (#337).
             utils.log_success("AWS IAM policy data exported successfully!")
             utils.log_success(f"File location: {output_path}")
             utils.log_info(f"Export contains {len(managed_policies)} managed and {len(inline_policies)} inline policies")
