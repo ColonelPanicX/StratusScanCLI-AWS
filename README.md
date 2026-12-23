@@ -217,6 +217,16 @@ If you scan a denied region anyway, the run still completes. A region is treated
 
 This applies to every AWS call an exporter makes, through the shared client (see Failures and Exit Codes below): an SCP-denied call in any sheet adds its region to **Regions Denied by SCP** and is not counted as a failure. Run through Smart Scan, a denied region is logged but not listed, because only the run report reads the manifest.
 
+### Profile and Output Directory
+
+`--profile NAME` and `--output-dir DIR` work on `stratusscan.py` (menu, `--run-all`, `--org-scan`, `--dry-run`), on the resource bundles and on every exporter. The profile you name is the one used for the partition check, for every client, and for every exporter a bundle, Smart Scan or a headless run starts, so a GovCloud profile is treated as GovCloud (FIPS endpoints, GovCloud service list, GovCloud regions) throughout. `stratusscan.py` passes both to its children as `STRATUSSCAN_PROFILE` and `STRATUSSCAN_OUTPUT_DIR`; you can set those yourself to the same effect.
+
+```bash
+python stratusscan.py --run-all --profile audit-gov --output-dir /tmp/audit
+```
+
+In `--run-all`, `--org-scan` and `--dry-run`, a flag the tool does not recognize is an error (exit 2), not a silent no-op. `--dry-run` also exits 1 when `config.json` is malformed or names an invalid region.
+
 ### Failures and Exit Codes
 
 An export is either complete or marked as failed. Every AWS client an exporter uses records each failed call, whichever sheet it was for and whether or not the exporter's own code caught the error. A failed save or S3 upload is recorded too. If anything was recorded, the exporter:

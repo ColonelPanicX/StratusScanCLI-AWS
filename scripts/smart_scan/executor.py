@@ -147,7 +147,8 @@ class ScriptExecutor:
         # Build subprocess environment: force non-interactive mode so scripts
         # never block on prompts. STRATUSSCAN_AUTO_RUN bypasses all input()
         # calls; STRATUSSCAN_REGIONS passes the caller's region selection.
-        env = os.environ.copy()
+        # Carry --profile / --output-dir to every child (#327).
+        env = utils.child_env_with_selection()
         env["STRATUSSCAN_AUTO_RUN"] = "1"
         if self.regions:
             env["STRATUSSCAN_REGIONS"] = ",".join(self.regions)

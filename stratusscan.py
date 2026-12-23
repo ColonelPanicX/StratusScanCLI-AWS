@@ -41,6 +41,7 @@ import sys
 import time
 import zipfile
 from pathlib import Path
+from typing import Optional
 
 # Add the current directory to the path to ensure we can import utils
 sys.path.append(os.path.dirname(os.path.abspath(__file__)))
@@ -935,7 +936,7 @@ def run_org_scan() -> None:
 
         print(f"\nScanning account: {acct_name} ({acct_id})...")
 
-        child_env = os.environ.copy()
+        child_env = utils.child_env_with_selection()
         child_env["STRATUSSCAN_ROLE_ARN"] = role_arn
         child_env["STRATUSSCAN_AUTO_RUN"] = "1"
 
@@ -1076,7 +1077,7 @@ def _resume_org_scan_from_session(session: dict) -> None:
     for acct_id, role_arn in remaining.items():
         acct_name = utils.get_account_name(acct_id)
         print(f"\n  Scanning: {acct_name} ({acct_id})...")
-        child_env = os.environ.copy()
+        child_env = utils.child_env_with_selection()
         child_env["STRATUSSCAN_ROLE_ARN"] = role_arn
         child_env["STRATUSSCAN_AUTO_RUN"] = "1"
         start_t = time.monotonic()
@@ -1152,7 +1153,7 @@ def _startup_interrupted_check() -> None:
     elif scan_type == "smart-scan":
         session_path = session.get("_path", "")
         smart_scan_path = Path(__file__).parent / "smart_scan.py"
-        child_env = os.environ.copy()
+        child_env = utils.child_env_with_selection()
         child_env["STRATUSSCAN_RESUME_SESSION_PATH"] = session_path
         utils.run_child_process(
             [sys.executable, str(smart_scan_path)], env=child_env, timeout=None, new_session=False
@@ -1325,7 +1326,7 @@ def _run_exporters_for_account(exporters, account_id, account_name, regions, rol
         name = script_path.name
         print(f"  [{idx}/{total}] {name}")
 
-        child_env = os.environ.copy()
+        child_env = utils.child_env_with_selection()
         child_env["STRATUSSCAN_AUTO_RUN"] = "1"
         child_env["STRATUSSCAN_RUN_MANIFEST"] = str(manifest_path)
         child_env["STRATUSSCAN_CURRENT_EXPORTER"] = name
@@ -1602,6 +1603,19 @@ def _build_parser() -> argparse.ArgumentParser:
         help="comma-separated regions for --run-all (e.g. us-east-1,us-west-2)",
     )
     parser.add_argument(
+        "--profile",
+        default=None,
+        metavar="NAME",
+        help="AWS named profile for this run: the partition check, every client and "
+        "every exporter subprocess use it (default: the standard boto3 resolution)",
+    )
+    parser.add_argument(
+        "--output-dir",
+        default=None,
+        metavar="DIR",
+        help="directory for exports and run reports (default: output/)",
+    )
+    parser.add_argument(
         "--org-scan",
         action="store_true",
         help="run the full audit across every active account in the AWS Organization (requires --scan-role)",
@@ -1621,10 +1635,12 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _run_dry_run() -> None:
-    """Validate credentials and config, print a summary, then exit 0."""
+def _run_dry_run(regions: Optional[str] = None) -> None:
+    """Validate credentials and config, print a summary, then exit 0 (1 if invalid)."""
     print("\nStratusScanCLI-AWS — dry run")
     print("=" * 60)
+
+    failed = False
 
     ok, account_id, _cred_error = utils.validate_aws_credentials()
     if not ok:
@@ -1639,8 +1655,20 @@ def _run_dry_run() -> None:
     partition = utils.detect_partition()
     print(f"  [✓] Partition: {partition}")
 
-    config, _ = utils.get_config()
-    print("  [✓] Config: loaded")
+    # An invalid configuration must fail the dry run, not just be logged (#327).
+    problems = utils.check_config_file()
+    if regions:
+        bad = [r for r in (x.strip() for x in regions.split(",")) if r and not utils.is_aws_region(r)]
+        if bad:
+            problems.append(f"--regions has invalid region name(s): {', '.join(bad)}")
+    if problems:
+        failed = True
+        print("  [✗] Config: invalid")
+        for problem in problems:
+            print(f"        - {problem}")
+    else:
+        utils.get_config()
+        print("  [✓] Config: loaded")
 
     # Count available scripts
     scripts_dir = Path(__file__).parent / "scripts"
@@ -1648,6 +1676,9 @@ def _run_dry_run() -> None:
     print(f"  [✓] Export scripts available: {script_count}")
 
     print("=" * 60)
+    if failed:
+        print("Dry run failed. Fix the configuration above before running.")
+        sys.exit(1)
     print("Dry run complete. No exports were run.")
     sys.exit(0)
 
@@ -1657,8 +1688,20 @@ def main():
     Main function to display the menu and handle script execution.
     """
     parser = _build_parser()
-    # parse_known_args so unrecognised flags don't abort interactive mode
-    args, _ = parser.parse_known_args()
+    # parse_known_args so an unrecognised flag doesn't abort interactive mode;
+    # but a headless mode (--run-all, --org-scan, --dry-run) rejects it with
+    # exit 2, so a mistyped or unsupported flag can never run an audit against
+    # the wrong credentials in silence (#327).
+    args, unknown = parser.parse_known_args()
+    if unknown and (args.run_all or args.org_scan or args.dry_run):
+        parser.error(f"unrecognized arguments: {' '.join(unknown)}")
+
+    # Selected profile / output dir: exported once so this process, its
+    # detect_partition() and every exporter subprocess resolve the same one.
+    if args.profile:
+        os.environ["STRATUSSCAN_PROFILE"] = args.profile
+    if args.output_dir:
+        os.environ["STRATUSSCAN_OUTPUT_DIR"] = str(Path(args.output_dir).expanduser().resolve())
 
     if args.verbose:
         # Lower the console handler to DEBUG so all log output reaches stdout
@@ -1670,7 +1713,7 @@ def main():
         utils.log_debug("Verbose mode enabled")
 
     if args.dry_run:
-        _run_dry_run()
+        _run_dry_run(args.regions)
         return  # sys.exit(0) called inside, but be explicit
 
     if args.org_scan:

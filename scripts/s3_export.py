@@ -49,7 +49,23 @@ except ImportError:
     except ImportError:
         print("ERROR: Could not import the utils module. Make sure utils.py is in the StratusScan directory.")
         sys.exit(1)
-args = utils.parse_script_args("Export S3 buckets inventory to Excel")
+def _add_own_arguments(parser: argparse.ArgumentParser) -> None:
+    """Flags private to this exporter, added to the shared parser.
+
+    ``--region`` is shared (``utils.parse_script_args``); it keeps its meaning
+    here: a single-region filter, or ``all``.
+    """
+    parser.add_argument('--format', choices=['xlsx', 'csv'], default='xlsx',
+                        help='Output format (xlsx or csv)')
+    parser.add_argument('--skip-size', action='store_true',
+                        help='Skip retrieving bucket sizes (faster)')
+    parser.add_argument('--non-interactive', action='store_true',
+                        help='Run in non-interactive mode using environment variables')
+
+
+args = utils.parse_script_args(
+    "Export S3 buckets inventory to Excel", extra_arguments=_add_own_arguments
+)
 
 def is_valid_aws_region(region_name):
     """
@@ -688,19 +704,9 @@ def main():
     if not utils.ensure_dependencies('pandas', 'openpyxl'):
         return
 
-    # Create argument parser
-    parser = argparse.ArgumentParser(description='Export AWS S3 bucket information')
-    parser.add_argument('--format', choices=['xlsx', 'csv'], default='xlsx',
-                        help='Output format (xlsx or csv)')
-    parser.add_argument('--skip-size', action='store_true',
-                        help='Skip retrieving bucket sizes (faster)')
-    parser.add_argument('--non-interactive', action='store_true',
-                        help='Run in non-interactive mode using environment variables')
-    parser.add_argument('--region', type=str, default=None,
-                        help='Specific AWS region to scan (default: all AWS regions)')
-
-    # Parse arguments
-    args = parser.parse_args()
+    # Flags were parsed at import by utils.parse_script_args (shared + own
+    # flags in one pass); a second parse_args() here rejected --regions,
+    # --profile and --output-dir with exit 2 (#327).
 
     # Detect partition and set partition-appropriate region examples
     partition = utils.detect_partition()

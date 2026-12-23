@@ -38,7 +38,29 @@ except ImportError:
     else:
         sys.path.append(str(script_dir))
     import utils
-args = utils.parse_script_args("Discover AWS services in use and export inventory to Excel")
+def _add_own_arguments(parser: argparse.ArgumentParser) -> None:
+    """Flags private to this exporter, added to the shared parser."""
+    parser.add_argument(
+        '--smart-scan',
+        action='store_true',
+        help='Automatically launch Smart Scan after service discovery'
+    )
+    parser.add_argument(
+        '--no-smart-scan',
+        action='store_true',
+        help='Skip Smart Scan prompt (discovery only)'
+    )
+    parser.add_argument(
+        '--quick-scan',
+        action='store_true',
+        help='Run Quick Scan (all recommended scripts) without interactive selection'
+    )
+
+
+args = utils.parse_script_args(
+    "Discover AWS services in use and export inventory to Excel",
+    extra_arguments=_add_own_arguments,
+)
 
 # Setup logging
 logger = utils.setup_logging('services-in-use-export')
@@ -1311,45 +1333,9 @@ def create_recommendations_sheet(services: dict[str, dict[str, Any]]) -> pd.Data
 
 def main():
     """Main execution function."""
-    # Parse command-line arguments
-    parser = argparse.ArgumentParser(
-        description='AWS Services In Use Discovery with Smart Scan Integration',
-        formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog="""
-Examples:
-  # Interactive mode (default)
-  python3 services-in-use-export.py
-
-  # Auto-launch Smart Scan with interactive selection
-  python3 services-in-use-export.py --smart-scan
-
-  # Skip Smart Scan prompt entirely
-  python3 services-in-use-export.py --no-smart-scan
-
-  # Run Quick Scan (all recommended scripts) automatically
-  python3 services-in-use-export.py --smart-scan --quick-scan
-        """
-    )
-
-    parser.add_argument(
-        '--smart-scan',
-        action='store_true',
-        help='Automatically launch Smart Scan after service discovery'
-    )
-
-    parser.add_argument(
-        '--no-smart-scan',
-        action='store_true',
-        help='Skip Smart Scan prompt (discovery only)'
-    )
-
-    parser.add_argument(
-        '--quick-scan',
-        action='store_true',
-        help='Run Quick Scan (all recommended scripts) without interactive selection'
-    )
-
-    parser.parse_args()
+    # Flags were parsed at import by utils.parse_script_args (shared + own
+    # flags in one pass); a second parse_args() here would reject --regions,
+    # --profile and --output-dir with exit 2 (#327).
 
     if not utils.ensure_dependencies('pandas', 'openpyxl'):
         return

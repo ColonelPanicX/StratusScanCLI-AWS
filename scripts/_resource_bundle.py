@@ -143,7 +143,8 @@ def run_script(
             error="Script file not found",
         )
 
-    env = os.environ.copy()
+    # Carry this bundle's --profile / --output-dir to the child (#327).
+    env = utils.child_env_with_selection()
     env['STRATUSSCAN_AUTO_RUN'] = '1'
     env['STRATUSSCAN_REGIONS'] = ','.join(regions)
 

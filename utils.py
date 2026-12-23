@@ -992,21 +992,36 @@ def get_scripts_dir() -> Path:
     return scripts_dir
 
 
+def _custom_output_dir() -> Optional[str]:
+    """The operator's chosen output directory, or None for the default ``output/``.
+
+    ``--output-dir`` (via ``parse_script_args``) wins over the
+    ``STRATUSSCAN_OUTPUT_DIR`` env var that a parent process exports so its
+    children write to the same place (#327).
+    """
+    if _SCRIPT_ARGS is not None and getattr(_SCRIPT_ARGS, "output_dir", "output") != "output":
+        return str(_SCRIPT_ARGS.output_dir)
+    env_dir = os.environ.get("STRATUSSCAN_OUTPUT_DIR", "").strip()
+    return env_dir or None
+
+
 def get_output_dir() -> Path:
     """
     Get the path to the output directory and create it if it doesn't exist.
 
     Resolution order:
-      1. ``_SCRIPT_ARGS.output_dir`` set by ``parse_script_args()`` (absolute
-         path is used as-is; relative path is resolved from CWD)
+      1. ``_SCRIPT_ARGS.output_dir`` set by ``parse_script_args()``, else the
+         ``STRATUSSCAN_OUTPUT_DIR`` env var a parent launcher set (#327); an
+         absolute path is used as-is, a relative path is resolved from CWD
       2. ``output/`` subdirectory of the StratusScan project root
 
     Returns:
         Path: Path to the output directory (guaranteed to exist)
     """
-    custom = _SCRIPT_ARGS is not None and _SCRIPT_ARGS.output_dir != "output"
-    if custom:
-        output_dir = Path(_SCRIPT_ARGS.output_dir)
+    custom_dir = _custom_output_dir()
+    custom = custom_dir is not None
+    if custom_dir is not None:
+        output_dir = Path(custom_dir)
         if not output_dir.is_absolute():
             output_dir = Path.cwd() / output_dir
     else:
@@ -3857,6 +3872,41 @@ def load_config() -> tuple[dict[str, str], dict[str, Any]]:
     return ACCOUNT_MAPPINGS, CONFIG_DATA
 
 
+def check_config_file() -> list[str]:
+    """
+    Strictly validate ``config.json`` and return a list of problems (empty = valid).
+
+    ``load_config()`` swallows a malformed file and carries on with empty
+    settings, which is right for an interactive run but wrong for ``--dry-run``,
+    whose job is to say a real run would misbehave (#327). This reads the file
+    without creating or modifying it. A missing file is not a problem: a real
+    run creates the default.
+    """
+    problems: list[str] = []
+    config_file = _config_path()
+    if not config_file.exists():
+        return problems
+    try:
+        with open(config_file, encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError) as e:
+        return [f"{config_file.name} cannot be read as JSON: {e}"]
+    if not isinstance(data, dict):
+        return [f"{config_file.name} must contain a JSON object at the top level"]
+
+    mappings = data.get("account_mappings", {})
+    if not isinstance(mappings, dict):
+        problems.append("account_mappings must be an object of account ID to name")
+    regions = data.get("default_regions", [])
+    if not isinstance(regions, list) or not all(isinstance(r, str) for r in regions):
+        problems.append("default_regions must be a list of region names")
+    else:
+        bad = [r for r in regions if not is_aws_region(r)]
+        if bad:
+            problems.append(f"default_regions has invalid region name(s): {', '.join(bad)}")
+    return problems
+
+
 def get_config() -> tuple[dict[str, str], dict[str, Any]]:
     """
     Lazy-load configuration. First call loads from disk; subsequent calls return cached values.
@@ -5232,7 +5282,10 @@ def get_auto_regions() -> Optional[list[str]]:
     return [r.strip() for r in val.split(",") if r.strip()] if val else None
 
 
-def parse_script_args(script_description: str) -> "argparse.Namespace":
+def parse_script_args(
+    script_description: str,
+    extra_arguments: Optional[Callable[["argparse.ArgumentParser"], None]] = None,
+) -> "argparse.Namespace":
     """
     Parse standard CLI arguments for an exporter script.
 
@@ -5247,10 +5300,15 @@ def parse_script_args(script_description: str) -> "argparse.Namespace":
 
     Args:
         script_description: One-line description shown in ``--help`` output.
+        extra_arguments: Optional callback that adds the exporter's own flags
+            to the same parser, so one parse accepts shared and private flags
+            together. An exporter must not run a second ``parse_args()``: that
+            rejects the shared flags with exit 2 (#327).
 
     Returns:
         argparse.Namespace with attributes:
-            region, regions, all_regions, profile, output_dir, yes
+            region, regions, all_regions, profile, output_dir, yes (plus any
+            flags ``extra_arguments`` added)
     """
     import argparse  # lazy import — keeps argparse out of the global namespace
 
@@ -5290,6 +5348,9 @@ def parse_script_args(script_description: str) -> "argparse.Namespace":
         action="store_true",
         help="Skip confirmation prompts (non-interactive mode)",
     )
+
+    if extra_arguments is not None:
+        extra_arguments(parser)
 
     args, _ = parser.parse_known_args()
     _SCRIPT_ARGS = args
@@ -5367,6 +5428,51 @@ def get_aws_regions() -> list[str]:
 # ---------------------------------------------------------------------------
 
 
+def _selected_profile(profile_name: Optional[str] = None) -> Optional[str]:
+    """Resolve the named profile: explicit arg, ``--profile``, then env (#327).
+
+    ``STRATUSSCAN_PROFILE`` is how ``stratusscan.py --profile X`` reaches every
+    exporter subprocess and every client built in-process. It is passed to
+    ``boto3.Session(profile_name=...)``, which sets the session's ``profile``
+    config variable explicitly (boto3 docs: Session constructor).
+    """
+    if profile_name:
+        return profile_name
+    if _SCRIPT_ARGS is not None and getattr(_SCRIPT_ARGS, "profile", None):
+        return _SCRIPT_ARGS.profile
+    return os.environ.get("STRATUSSCAN_PROFILE", "").strip() or None
+
+
+def _base_session(
+    region_name: Optional[str] = None, profile_name: Optional[str] = None
+) -> boto3.Session:
+    """The one place a credential-carrying session is built from the profile.
+
+    ``detect_partition()``, the STS caller session and ``get_aws_session()`` all
+    come through here, so the partition decision and the clients that follow it
+    can never read different credentials (#327). It never assumes a role.
+    """
+    return boto3.Session(region_name=region_name, profile_name=_selected_profile(profile_name))
+
+
+def child_env_with_selection(env: Optional[dict] = None) -> dict:
+    """Return ``env`` (default: a copy of ``os.environ``) carrying the profile and
+    output directory this process was started with, for a child to inherit (#327).
+
+    Every child launch (menu, Smart Scan, bundles, headless runs, org-scan) goes
+    through this so ``--profile`` / ``--output-dir`` are never silently dropped.
+    """
+    out = dict(os.environ) if env is None else env
+    profile = _selected_profile()
+    if profile:
+        out["STRATUSSCAN_PROFILE"] = profile
+    custom_dir = _custom_output_dir()
+    if custom_dir:
+        # Absolute: the child may run from a different CWD.
+        out["STRATUSSCAN_OUTPUT_DIR"] = str(Path(custom_dir).resolve())
+    return out
+
+
 def detect_partition(region_name: Optional[str] = None) -> str:
     """
     Detect AWS partition from region or credentials.
@@ -5383,12 +5489,15 @@ def detect_partition(region_name: Optional[str] = None) -> str:
         return "aws"
 
     try:
-        session = boto3.Session()
+        # Same profile source as every client (#327); never assumes a role, so
+        # this cannot recurse into _assume_role_cached.
+        session = _base_session()
 
         region = session.region_name or "us-east-1"
         if region.startswith("us-gov"):
             return "aws-us-gov"
 
+        # Only reached for a non-GovCloud region, where FIPS is not forced.
         sts = session.client("sts")
         arn = sts.get_caller_identity()["Arn"]
         if "aws-us-gov" in arn:
@@ -5432,7 +5541,7 @@ def _assume_role_cached(
     log = logging.getLogger("stratusscan.utils")
     # Profile is part of the key: the same role assumed from two caller
     # profiles must not share cached credentials.
-    profile = profile_name or (_SCRIPT_ARGS.profile if _SCRIPT_ARGS else None)
+    profile = _selected_profile(profile_name)
     cache_key: tuple[str, Optional[str], Optional[str]] = (role_arn, region_name, profile)
 
     # Validate partition alignment before any STS call
@@ -5464,12 +5573,15 @@ def _assume_role_cached(
         session_name = f"stratusscan-{account_id}"[:64]
 
         # Build caller session (uses profile / env creds, not the assumed role)
-        caller_session = boto3.Session(region_name=region_name, profile_name=profile)
+        caller_session = _base_session(region_name, profile)
 
         # FIPS for GovCloud STS — must be set on the botocore Config, not as a
-        # client() kwarg (boto3 rejects it there).
+        # client() kwarg (boto3 rejects it there). The effective region falls
+        # back to the profile's, exactly as get_boto3_client() does, so STS
+        # enforcement matches every other client (#327).
+        sts_region = region_name or caller_session.region_name
         sts_config = None
-        if region_name and region_name.startswith("us-gov-"):
+        if isinstance(sts_region, str) and sts_region.startswith("us-gov-"):
             sts_config = Config(use_fips_endpoint=True)
 
         sts_client = caller_session.client("sts", config=sts_config)
@@ -5534,6 +5646,7 @@ def get_aws_session(
     Profile resolution order (when role_arn is None):
       1. ``profile_name`` argument (explicit caller override)
       2. ``_SCRIPT_ARGS.profile`` set by ``parse_script_args()``
+      2b. ``STRATUSSCAN_PROFILE`` env var (set by ``stratusscan.py --profile``)
       3. boto3 default (AWS_PROFILE env var, ~/.aws/config default)
 
     Args:
@@ -5566,8 +5679,7 @@ def get_aws_session(
             region_name=region_name,
         )
 
-    profile = profile_name or (_SCRIPT_ARGS.profile if _SCRIPT_ARGS else None)
-    return boto3.Session(region_name=region_name, profile_name=profile)
+    return _base_session(region_name, profile_name)
 
 
 def get_boto3_client(
