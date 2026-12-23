@@ -251,7 +251,7 @@ class TestProvenanceNote:
             }
         )
         assert "20260917181725" in note
-        assert "2026-09-17" in note
+        assert "09.17.2026" in note
 
     def test_cached_note_says_cached(self):
         note = pricing_feed.provenance_note(

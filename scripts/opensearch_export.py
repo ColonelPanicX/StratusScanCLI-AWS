@@ -41,34 +41,18 @@ REQUIRED_ACTIONS = [
 
 args = utils.parse_script_args("Export Amazon OpenSearch Service domains to Excel")
 
-def load_opensearch_pricing_data(region: str = 'us-east-1') -> dict[str, Any]:
-    """Load OpenSearch pricing data from the reference JSON file."""
-    pricing_data: dict[str, Any] = {}
+def load_opensearch_pricing_data(region: str = 'us-east-1') -> tuple[dict[str, Any], dict[str, Any]]:
+    """
+    Load the scanned Region's OpenSearch instance rates from the AWS price feed snapshot.
+
+    Returns ``({instance_type: rate block}, provenance)``. Only ``region``'s own
+    rows are used (#323); a type or Region with no row is absent (cost N/A).
+    """
     try:
-        script_dir = Path(__file__).parent.absolute()
-        pricing_file = script_dir.parent / 'reference' / 'opensearch-pricing.json'
-        if not pricing_file.exists():
-            utils.log_warning(f"OpenSearch pricing file not found at {pricing_file}")
-            return pricing_data
-        with open(pricing_file, encoding='utf-8') as fh:
-            data = json.load(fh)
-        partition = utils.detect_partition(region)
-        pricing_region = 'us-gov-west-1' if partition == 'aws-us-gov' else 'us-east-1'
-        for instance_type, info in data.get('records', {}).items():
-            regional = (
-                info.get('pricing', {}).get(pricing_region)
-                or {}  # no feed row for this partition -> null, never a us-east-1 stand-in
-            )
-            if regional:
-                pricing_data[instance_type] = regional
-        utils.log_info(
-            f"Loaded OpenSearch pricing data for {len(pricing_data)} instance types "
-            f"({pricing_region} pricing)"
-        )
-        return pricing_data
+        return utils.bundled_record_pricing('opensearch', region)
     except Exception as e:
         utils.log_warning(f"Error loading OpenSearch pricing data: {e}")
-        return pricing_data
+        return {}, {"source": "unavailable", "region": region, "region_rows": 0}
 
 
 def calculate_opensearch_monthly_cost(
@@ -277,13 +261,8 @@ def scan_opensearch_domains_in_region(region: str) -> list[dict[str, Any]]:
         utils.log_error(f"Skipping invalid AWS region: {region}")
         return region_domains
 
-    pricing_data = load_opensearch_pricing_data(region)
-    partition = utils.detect_partition(region)
-    cost_note = (
-        "Estimate (us-gov-west-1 pricing); data nodes only"
-        if partition == 'aws-us-gov'
-        else "Estimate (us-east-1 pricing); data nodes only"
-    )
+    pricing_data, pricing_provenance = load_opensearch_pricing_data(region)
+    cost_note = f"Data nodes only. {utils.pricing_cost_note(pricing_provenance)}"
 
     opensearch_client = utils.get_boto3_client('opensearch', region_name=region)
 

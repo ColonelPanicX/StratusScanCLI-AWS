@@ -15,7 +15,6 @@ Features:
 Output: Excel file with 5 worksheets
 """
 
-import json
 import sys
 from pathlib import Path
 from typing import Any
@@ -41,23 +40,26 @@ REQUIRED_ACTIONS = [
 
 args = utils.parse_script_args("Export Amazon DocumentDB clusters to Excel")
 
-def load_documentdb_pricing_data(region: str) -> dict[str, float]:
-    """Load DocumentDB on-demand monthly pricing for the given region's partition."""
-    pricing_file = Path(__file__).parent.parent / 'reference' / 'documentdb-pricing.json'
+def load_documentdb_pricing_data(region: str) -> tuple[dict[str, float], dict[str, Any]]:
+    """
+    Load the scanned Region's DocumentDB on-demand monthly rates (Standard config).
+
+    Returns ``({instance_class: USD/month}, provenance)``. Only ``region``'s own
+    AWS price feed rows are used (#323); a class or Region with no row is absent.
+    """
     try:
-        with open(pricing_file, encoding='utf-8') as fh:
-            data = json.load(fh)
-        records = data.get('records', {})
-        partition = utils.detect_partition(region)
-        price_region = 'us-gov-west-1' if partition == 'aws-us-gov' else 'us-east-1'
-        pricing = {}
-        for instance_type, info in records.items():
-            region_pricing = (info.get('pricing') or {}).get(price_region)
-            if region_pricing:
-                pricing[instance_type] = region_pricing.get('on_demand_monthly_usd')
-        return pricing
-    except Exception:
-        return {}
+        blocks, provenance = utils.bundled_record_pricing('documentdb', region)
+    except Exception as e:
+        utils.log_warning(f"Error loading DocumentDB pricing data: {e}")
+        return {}, {"source": "unavailable", "region": region, "region_rows": 0}
+    pricing = {
+        name: block['on_demand_monthly_usd']
+        for name, block in blocks.items()
+        if block.get('on_demand_monthly_usd') is not None
+    }
+    provenance = dict(provenance)
+    provenance['region_rows'] = len(pricing)
+    return pricing, provenance
 
 
 def calculate_documentdb_instance_monthly_cost(instance_class: str, pricing_data: dict[str, float]):
@@ -230,7 +232,8 @@ def collect_documentdb_clusters(regions: list[str]) -> tuple[list[dict[str, Any]
 def _scan_documentdb_instances_region(region: str) -> list[dict[str, Any]]:
     """Scan a single region for DocumentDB instances."""
     instances_data = []
-    pricing_data = load_documentdb_pricing_data(region)
+    pricing_data, pricing_provenance = load_documentdb_pricing_data(region)
+    pricing_note = utils.pricing_cost_note(pricing_provenance)
 
     try:
         docdb_client = utils.get_boto3_client('docdb', region_name=region)
@@ -303,7 +306,11 @@ def _scan_documentdb_instances_region(region: str) -> list[dict[str, Any]]:
                     'CA Certificate': ca_certificate_identifier,
                     'CloudWatch Logs': logs_exports_str,
                     'Monthly Cost (On-Demand)': monthly_cost,
-                    'Cost Note': 'Estimate (us-east-1 on-demand; Standard config; instance only)' if monthly_cost != 'N/A' else 'Pricing unavailable for this instance type',
+                    'Cost Note': (
+                        f'Standard storage config; instance only. {pricing_note}'
+                        if monthly_cost != 'N/A'
+                        else f'No rate for this instance class in {region}. {pricing_note}'
+                    ),
                 })
 
     except Exception as e:

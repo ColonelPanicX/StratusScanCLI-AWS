@@ -180,16 +180,5 @@
     "us-gov-west-1": {"gp3":0.096,"gp2":0.12,"io1":0.15,"sc1":0.018,"standard":0.065,"st1":0.054,"io2":0.15},
     "us-west-1": {"st1":0.054,"gp3":0.096,"io1":0.138,"gp2":0.12,"io2":0.138,"standard":0.08,"sc1":0.018},
     "us-west-2": {"gp2":0.1,"gp3":0.08,"io2":0.125,"standard":0.05,"io1":0.125,"sc1":0.015,"st1":0.045}
-  },
-  "legacy_rates_region": "us-east-1",
-  "legacy_rates_note": "Compatibility view of the us-east-1 rows for exporters that have not yet moved to the per-Region 'regions' block. Every value is a published feed row; it is removed when the exporters are migrated.",
-  "rates": {
-    "standard": 0.05,
-    "sc1": 0.015,
-    "io2": 0.125,
-    "gp2": 0.1,
-    "gp3": 0.08,
-    "io1": 0.125,
-    "st1": 0.045
   }
 }

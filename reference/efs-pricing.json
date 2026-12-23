@@ -185,15 +185,5 @@
     "us-gov-west-1": {"regional_ia_per_gb_month":0.0424,"regional_standard_per_gb_month":0.36,"one_zone_standard_per_gb_month":0.192,"one_zone_ia_per_gb_month":0.0226,"regional_archive_per_gb_month":0.0128,"provisioned_throughput_per_mibps_month":7.2},
     "us-west-1": {"regional_archive_per_gb_month":0.01,"one_zone_ia_per_gb_month":0.0151,"one_zone_standard_per_gb_month":0.176,"regional_standard_per_gb_month":0.33,"provisioned_throughput_per_mibps_month":6.6,"regional_ia_per_gb_month":0.0283},
     "us-west-2": {"regional_ia_per_gb_month":0.025,"provisioned_throughput_per_mibps_month":6.0,"regional_standard_per_gb_month":0.3,"regional_archive_per_gb_month":0.008,"one_zone_ia_per_gb_month":0.0133,"one_zone_standard_per_gb_month":0.16}
-  },
-  "legacy_rates_region": "us-east-1",
-  "legacy_rates_note": "Compatibility view of the us-east-1 rows for exporters that have not yet moved to the per-Region 'regions' block. Every value is a published feed row; it is removed when the exporters are migrated.",
-  "rates": {
-    "regional_ia_per_gb_month": 0.025,
-    "one_zone_ia_per_gb_month": 0.0133,
-    "one_zone_standard_per_gb_month": 0.16,
-    "provisioned_throughput_per_mibps_month": 6.0,
-    "regional_archive_per_gb_month": 0.008,
-    "regional_standard_per_gb_month": 0.3
   }
 }

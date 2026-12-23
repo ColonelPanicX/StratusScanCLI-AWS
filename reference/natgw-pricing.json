@@ -184,11 +184,5 @@
     "us-gov-west-1": {"data_processing_per_gb":0.054,"hourly":0.054},
     "us-west-1": {"data_processing_per_gb":0.048,"hourly":0.048},
     "us-west-2": {"hourly":0.045,"data_processing_per_gb":0.045}
-  },
-  "legacy_rates_region": "us-east-1",
-  "legacy_rates_note": "Compatibility view of the us-east-1 rows for exporters that have not yet moved to the per-Region 'regions' block. Every value is a published feed row; it is removed when the exporters are migrated.",
-  "rates": {
-    "data_processing_per_gb": 0.045,
-    "hourly": 0.045
   }
 }

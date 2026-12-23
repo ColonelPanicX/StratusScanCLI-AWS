@@ -26,7 +26,6 @@ Phase 4B Update:
 """
 
 import datetime
-import json
 import re
 import sys
 from pathlib import Path
@@ -112,31 +111,19 @@ def format_tags(tags):
     else:
         return 'N/A'
 
-def load_ebs_pricing_data():
+def load_ebs_pricing_data(region='us-east-1'):
     """
-    Load EBS volume pricing data from the reference JSON file.
+    Load EBS volume rates for ``region`` from the bundled AWS price feed snapshot.
+
+    Only the scanned Region's own rows are used (#323); a Region with no rows
+    gives an empty map and every volume's cost reads N/A.
 
     Returns:
-        dict: Dictionary mapping volume types to price per GB per month
+        tuple: ``({volume_type: USD per GB-month}, provenance)``.
     """
-    pricing_data = {}
-    try:
-        script_dir = Path(__file__).parent.absolute()
-        pricing_file = script_dir.parent / 'reference' / 'ebs-pricing.json'
-
-        if not pricing_file.exists():
-            utils.log_warning(f"Pricing file not found at {pricing_file}")
-            return pricing_data
-
-        with open(pricing_file, encoding='utf-8') as fh:
-            data = json.load(fh)
-        pricing_data = {k: float(v) for k, v in data.get('rates', {}).items()}
-        utils.log_info(f"Loaded pricing data for {len(pricing_data)} EBS volume types")
-        return pricing_data
-
-    except Exception as e:
-        utils.log_warning(f"Error loading EBS pricing data: {e}")
-        return pricing_data
+    pricing_data, provenance = utils.bundled_flat_pricing('ebs', region)
+    utils.log_info(f"Loaded pricing data for {len(pricing_data)} EBS volume types ({region})")
+    return pricing_data, provenance
 
 def parse_ebs_price(price_str):
     """
@@ -184,7 +171,7 @@ def calculate_ebs_monthly_cost(volume_type, size_gb, state, pricing_data):
     total_cost = price_per_gb * size_gb
     return round(total_cost, 2)
 
-def _build_volume_data(volume, region, pricing_data):
+def _build_volume_data(volume, region, pricing_data, cost_note=''):
     """
     Build the export row for a single EBS volume.
 
@@ -197,6 +184,7 @@ def _build_volume_data(volume, region, pricing_data):
         volume (dict): A single Volumes entry from describe_volumes.
         region (str): AWS region name.
         pricing_data (dict): EBS pricing data.
+        cost_note (str): Source/date note for the cost column.
 
     Returns:
         dict: The assembled volume row.
@@ -254,6 +242,7 @@ def _build_volume_data(volume, region, pricing_data):
         'Size (GB)': size_gb,
         'Volume Type': volume_type,
         'Monthly Cost': monthly_cost,
+        'Cost Note': cost_note,
         'State': state,
         'Attached To': instance_id,
         'Device Name': device_name,
@@ -304,7 +293,11 @@ def get_ebs_volumes(region):
     volumes_data = []
 
     # Load EBS pricing data
-    pricing_data = load_ebs_pricing_data()
+    pricing_data, pricing_provenance = load_ebs_pricing_data(region)
+    cost_note = (
+        f"Storage only (GB-month); IOPS, throughput and snapshots not priced. "
+        f"{utils.pricing_cost_note(pricing_provenance)}"
+    )
 
     # Use pagination to handle large numbers of volumes
     paginator = ec2_client.get_paginator('describe_volumes')
@@ -318,7 +311,7 @@ def get_ebs_volumes(region):
     for volume in all_volumes:
         volume_id = volume.get('VolumeId', 'Unknown')
         try:
-            volume_data = _build_volume_data(volume, region, pricing_data)
+            volume_data = _build_volume_data(volume, region, pricing_data, cost_note)
         except Exception as e:
             skipped += 1
             utils.log_error(

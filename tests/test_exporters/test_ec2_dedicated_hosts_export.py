@@ -94,10 +94,10 @@ class TestSilentCollectionFailureRegression:
 
         original = ec2_dedicated_hosts_export._build_host_row
 
-        def raise_for_bad(host, region, host_pricing, is_govcloud):
+        def raise_for_bad(host, region, host_pricing, is_govcloud, *rest):
             if host.get("HostId") == bad_host_id:
                 raise KeyError("SomeUnexpectedField")
-            return original(host, region, host_pricing, is_govcloud)
+            return original(host, region, host_pricing, is_govcloud, *rest)
 
         monkeypatch.setattr(ec2_dedicated_hosts_export, "_build_host_row", raise_for_bad)
 

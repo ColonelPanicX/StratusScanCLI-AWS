@@ -15,7 +15,6 @@ Features:
 Output: Excel file with 5 worksheets
 """
 
-import json
 import sys
 from pathlib import Path
 from typing import Any
@@ -41,34 +40,18 @@ REQUIRED_ACTIONS = [
 
 args = utils.parse_script_args("Export Amazon Redshift clusters to Excel")
 
-def load_redshift_pricing_data(region: str = 'us-east-1') -> dict[str, Any]:
-    """Load Redshift pricing data from the reference JSON file."""
-    pricing_data: dict[str, Any] = {}
+def load_redshift_pricing_data(region: str = 'us-east-1') -> tuple[dict[str, Any], dict[str, Any]]:
+    """
+    Load the scanned Region's Redshift node rates from the AWS price feed snapshot.
+
+    Returns ``({node_type: rate block}, provenance)``. Only ``region``'s own rows
+    are used (#323); a node type or Region with no row is absent (cost N/A).
+    """
     try:
-        script_dir = Path(__file__).parent.absolute()
-        pricing_file = script_dir.parent / 'reference' / 'redshift-pricing.json'
-        if not pricing_file.exists():
-            utils.log_warning(f"Redshift pricing file not found at {pricing_file}")
-            return pricing_data
-        with open(pricing_file, encoding='utf-8') as fh:
-            data = json.load(fh)
-        partition = utils.detect_partition(region)
-        pricing_region = 'us-gov-west-1' if partition == 'aws-us-gov' else 'us-east-1'
-        for node_type, info in data.get('records', {}).items():
-            regional = (
-                info.get('pricing', {}).get(pricing_region)
-                or {}  # no feed row for this partition -> null, never a us-east-1 stand-in
-            )
-            if regional:
-                pricing_data[node_type] = regional
-        utils.log_info(
-            f"Loaded Redshift pricing data for {len(pricing_data)} node types "
-            f"({pricing_region} pricing)"
-        )
-        return pricing_data
+        return utils.bundled_record_pricing('redshift', region)
     except Exception as e:
         utils.log_warning(f"Error loading Redshift pricing data: {e}")
-        return pricing_data
+        return {}, {"source": "unavailable", "region": region, "region_rows": 0}
 
 
 def calculate_redshift_monthly_cost(
@@ -119,13 +102,8 @@ def scan_redshift_clusters_in_region(region: str) -> list[dict[str, Any]]:
         return []
 
     region_clusters = []
-    pricing_data = load_redshift_pricing_data(region)
-    partition = utils.detect_partition(region)
-    cost_note = (
-        "Estimate (us-gov-west-1 pricing)"
-        if partition == 'aws-us-gov'
-        else "Estimate (us-east-1 pricing)"
-    )
+    pricing_data, pricing_provenance = load_redshift_pricing_data(region)
+    cost_note = f"Compute nodes only. {utils.pricing_cost_note(pricing_provenance)}"
 
     redshift_client = utils.get_boto3_client('redshift', region_name=region)
 

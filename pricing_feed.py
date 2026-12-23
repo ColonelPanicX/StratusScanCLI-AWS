@@ -111,36 +111,122 @@ def _utc_now_iso() -> str:
     )
 
 
-def provenance_note(provenance: dict[str, Any]) -> str:
+#: A bundled snapshot older than this is shown with a stale warning (#323). Old
+#: prices are still used -- never hidden, never passed off as current.
+STALE_AFTER_DAYS = 60
+
+
+def format_snapshot_date(value: str | None) -> str:
+    """
+    Render an ISO date or timestamp as ``MM.DD.YYYY`` (the project date format).
+
+    Anything that does not start with ``YYYY-MM-DD`` is returned unchanged, and
+    an empty value renders as ``"unknown date"`` -- a note must never be blank.
+    """
+    text = (value or "").strip()
+    if not text:
+        return "unknown date"
+    try:
+        parsed = datetime.date.fromisoformat(text[:10])
+    except ValueError:
+        return text
+    return parsed.strftime("%m.%d.%Y")
+
+
+def _snapshot_date_of(provenance: dict[str, Any]) -> str:
+    """The date a bundled snapshot was pulled (``snapshot_date``), else its feed date."""
+    return (
+        provenance.get("snapshot_date")
+        or provenance.get("feed_publication_date")
+        or provenance.get("retrieved_at")
+        or ""
+    )[:10]
+
+
+def snapshot_age_days(
+    provenance: dict[str, Any], today: datetime.date | None = None
+) -> int | None:
+    """
+    Age in whole days of a bundled snapshot, or None when it cannot be known.
+
+    Args:
+        provenance: A provenance dict from :func:`get_pricing` or the bundled readers.
+        today: The date to measure against. Injected so the 60-day rule can be
+            tested with a fixed clock; defaults to the current UTC date.
+    """
+    raw = _snapshot_date_of(provenance)
+    try:
+        pulled = datetime.date.fromisoformat(raw)
+    except ValueError:
+        return None
+    reference = today or datetime.datetime.now(datetime.timezone.utc).date()
+    return (reference - pulled).days
+
+
+def stale_warning(
+    provenance: dict[str, Any], today: datetime.date | None = None
+) -> str | None:
+    """
+    Return the stale-snapshot warning text, or None when no warning applies.
+
+    Only a bundled snapshot can be stale: a live or cached feed read is current
+    by construction. An undated bundled snapshot is treated as stale, because
+    its age cannot be shown to be under the limit.
+    """
+    if provenance.get("source") != SOURCE_BUNDLED:
+        return None
+    age = snapshot_age_days(provenance, today)
+    if age is None:
+        return (
+            "STALE PRICES: the bundled price snapshot has no readable date, so its "
+            "age cannot be confirmed. Shown prices may not be current."
+        )
+    if age > STALE_AFTER_DAYS:
+        return (
+            f"STALE PRICES: the bundled price snapshot is {age} days old "
+            f"(limit {STALE_AFTER_DAYS}). Shown prices may not be current; run with "
+            "network access to the AWS price feed, or update StratusScan."
+        )
+    return None
+
+
+def provenance_note(
+    provenance: dict[str, Any], today: datetime.date | None = None
+) -> str:
     """
     Render a provenance block as one short phrase for a workbook cell.
 
     This is the string that goes in an exporter's ``Cost Note`` column, so a
-    reader can tell where a cost figure came from without opening the repo.
+    reader can tell where a cost figure came from, and how old it is, without
+    opening the repo. A bundled snapshot older than :data:`STALE_AFTER_DAYS`
+    carries the stale warning in the same cell.
 
     Args:
         provenance: A provenance dict from :func:`get_pricing`.
+        today: Clock for the stale rule; tests inject a fixed date.
 
     Returns:
-        A phrase such as ``"AWS price feed 20260917181725, retrieved
-        2026-09-17"`` or ``"bundled snapshot 2026-09-17"``. Never empty.
+        A phrase such as ``"AWS price feed, snapshot 09.17.2026 (live, feed
+        version 20260917181725)"`` or ``"AWS price feed, snapshot 12.23.2026
+        (bundled)"``. Never empty.
     """
     source = provenance.get("source", SOURCE_UNAVAILABLE)
     version = provenance.get("feed_version")
-    retrieved = (provenance.get("retrieved_at") or "")[:10]
 
     if source in (SOURCE_LIVE_FEED, SOURCE_CACHED_FEED) and version:
-        label = "AWS price feed" if source == SOURCE_LIVE_FEED else "AWS price feed (cached)"
-        return f"{label} {version}, retrieved {retrieved}" if retrieved else f"{label} {version}"
+        when = format_snapshot_date(provenance.get("retrieved_at"))
+        kind = "live" if source == SOURCE_LIVE_FEED else "cached"
+        return f"AWS price feed, snapshot {when} ({kind}, feed version {version})"
 
     if source == SOURCE_BUNDLED:
-        snapshot = provenance.get("feed_publication_date") or provenance.get("snapshot_date") or ""
-        snapshot = snapshot[:10]
-        note = f"bundled snapshot {snapshot}" if snapshot else "bundled snapshot"
+        note = f"AWS price feed, snapshot {format_snapshot_date(_snapshot_date_of(provenance))} (bundled"
         reason = provenance.get("fallback_reason")
-        return f"{note} ({reason})" if reason else note
+        note += f"; {reason})" if reason else ")"
+        warning = stale_warning(provenance, today)
+        return f"{note}. {warning}" if warning else note
 
-    return "pricing source unavailable"
+    reason = provenance.get("fallback_reason")
+    return f"pricing source unavailable ({reason})" if reason else "pricing source unavailable"
 
 
 # =============================================================================
@@ -989,30 +1075,6 @@ def extract_fsx_rates(
     return rates_by_region
 
 
-#: Compatibility view for ``fsx_export.py``, which still looks up
-#: ``{FileSystemType}_{StorageType}``. Each legacy key is pointed at ONE published
-#: row -- the Single-AZ base deployment, which is what the hand-built file held.
-#: That is a mapping, not a derivation, but it is the very ambiguity phase 2
-#: removes (a Multi-AZ file system is priced at the Single-AZ row today, exactly
-#: as before). Legacy keys with no Single-AZ row (Lustre HDD, ONTAP HDD,
-#: OpenZFS HDD) are omitted and export as N/A rather than as a neighbour's rate.
-_FSX_LEGACY_KEYS: dict[str, str] = {
-    "WINDOWS_SSD": fsx_rate_key("Windows", "Single-AZ", "SSD", "N/A", "Storage"),
-    "WINDOWS_HDD": fsx_rate_key("Windows", "Single-AZ", "HDD", "N/A", "Storage:HDD"),
-    "LUSTRE_SSD": fsx_rate_key("Lustre", "Single-AZ", "SSD", "N/A", "Storage"),
-    "ONTAP_SSD": fsx_rate_key("ONTAP", "Single-AZ_2N", "SSD", "N/A", "Storage.SAZ_2N:SSD"),
-    "OPENZFS_SSD": fsx_rate_key("OpenZFS", "Single-AZ", "SSD", "N/A", "Storage.SAZ:SSD"),
-}
-
-
-def _fsx_legacy_view(region_rates: dict[str, Any]) -> dict[str, Any]:
-    return {
-        legacy: region_rates[key]
-        for legacy, key in _FSX_LEGACY_KEYS.items()
-        if region_rates.get(key) is not None
-    }
-
-
 # =============================================================================
 # INSTANCE-HOUR OFFERS: ELASTICACHE, OPENSEARCH, REDSHIFT, NEPTUNE, DOCUMENTDB, SAGEMAKER
 # =============================================================================
@@ -1344,6 +1406,73 @@ def extract_rds_storage_rates(
     return rates_by_region
 
 
+#: API ``StorageType`` -> the feed's ``Volume Type`` labels for it. The feed labels
+#: the same volume differently by engine (``General Purpose`` for MySQL and
+#: PostgreSQL, ``General Purpose (SSD)`` for SQL Server and Oracle), so each type
+#: lists every label observed against its own usage type (RDS:GP2-Storage,
+#: RDS:PIOPS-Storage, ...). Verified against the 12.22.2026 AmazonRDS feed.
+RDS_STORAGE_VOLUME_LABELS: dict[str, tuple[str, ...]] = {
+    "standard": ("Magnetic",),
+    "gp2": ("General Purpose", "General Purpose (SSD)"),
+    "gp3": ("General Purpose-GP3",),
+    "io1": ("Provisioned IOPS", "Provisioned IOPS (SSD)"),
+    "io2": ("Provisioned IOPS-IO2",),
+}
+
+
+def rds_storage_rate(
+    region_rates: dict[str, Any],
+    feed_engine: str,
+    edition: str,
+    license_model: str,
+    storage_type: str,
+    deployment: str,
+) -> tuple[float | None, str]:
+    """
+    Look up one RDS storage rate (USD per GB-month) in a Region's storage block.
+
+    The rate is the ``Database Storage`` row for exactly this engine, edition,
+    license, volume type and deployment option (Single-AZ and Multi-AZ are
+    separate rows). It never reads EBS rates, never falls back to another
+    engine's row, and never combines rows.
+
+    ``region_rates`` is the raw Region block, so a key the feed publishes twice
+    at different prices (stored as ``null``) is seen as ambiguous and returns
+    no price rather than being skipped.
+
+    Returns:
+        ``(rate, reason)``; ``reason`` is empty when priced.
+    """
+    labels = RDS_STORAGE_VOLUME_LABELS.get(storage_type)
+    if labels is None:
+        return None, f"no RDS storage rate for storage type '{storage_type}'"
+
+    if license_model == "Bring your own media":
+        scopes = [(f"{edition}-BYOM", license_model), (f"{edition}-BYOM", "")]
+    else:
+        scopes = [(edition, license_model), (edition, "")]
+
+    for scope_edition, scope_license in scopes:
+        found = {
+            label: region_rates[key]
+            for label in labels
+            for key in (rds_storage_key(
+                feed_engine, scope_edition, scope_license, label, deployment, ""
+            ),)
+            if key in region_rates
+        }
+        if not found:
+            continue
+        values = set(found.values())
+        if None in values or len(values) != 1:
+            return None, (
+                f"the feed publishes conflicting {storage_type} {deployment} storage "
+                "rates for this engine"
+            )
+        return float(values.pop()), ""
+    return None, f"no feed storage rate for {feed_engine} {storage_type} {deployment}"
+
+
 # =============================================================================
 # DATASET REGISTRY
 # =============================================================================
@@ -1369,9 +1498,6 @@ class Dataset:
             other families are never offered to it.
         unit: Human-readable unit of a flat rate.
         sku_filters: The row selection, recorded in the snapshot.
-        legacy_view: For flat datasets, the function that builds the
-            us-east-1 ``rates`` block the not-yet-migrated exporters read.
-            ``None`` means the file has no such block.
     """
 
     name: str
@@ -1382,13 +1508,7 @@ class Dataset:
     families: frozenset
     unit: str = ""
     sku_filters: dict[str, Any] = field(default_factory=dict)
-    legacy_view: Callable[[dict[str, Any]], dict[str, Any]] | None = None
     finalize: Callable[[dict[str, Any]], None] | None = None
-
-
-def _identity(rates: dict[str, Any]) -> dict[str, Any]:
-    """Compatibility view: the Region's rates minus any withheld (``None``) key."""
-    return {key: value for key, value in rates.items() if value is not None}
 
 
 _ON_DEMAND = {"TermType": "OnDemand"}
@@ -1410,14 +1530,12 @@ DATASETS: dict[str, Dataset] = {
             frozenset({"Storage"}), "USD per GB per month",
             {**_ON_DEMAND, "Product Family": "Storage", "usageType": _EBS_USAGE_RE.pattern,
              "key": "Volume API Name"},
-            _identity,
         ),
         Dataset(
             "natgw", "AmazonEC2", "natgw-pricing.json", extract_natgw_rates, "flat",
             frozenset({"NAT Gateway"}), "USD per NAT gateway hour; USD per GB processed",
             {**_ON_DEMAND, "Product Family": "NAT Gateway",
              "usageType": [_NATGW_HOURLY_RE.pattern, _NATGW_BYTES_RE.pattern]},
-            _identity,
         ),
         Dataset(
             "dedicated_host", "AmazonEC2", "dedicated-host-pricing.json",
@@ -1425,7 +1543,6 @@ DATASETS: dict[str, Dataset] = {
             "USD per dedicated host per hour; monthly = hourly x 730",
             {**_ON_DEMAND, "Product Family": "Dedicated Host", "Unit": "Hrs",
              "usageType": _HOST_USAGE_RE.pattern},
-            _identity,
         ),
         Dataset(
             "rds", "AmazonRDS", "rds-pricing.json", extract_rds_records, "records",
@@ -1449,21 +1566,18 @@ DATASETS: dict[str, Dataset] = {
             {**_ON_DEMAND, "Product Family": "Storage", "StartingRange": "0",
              "usageType": sorted(_S3_STORAGE_KEYS),
              "volume_type_pinned": True},
-            _identity,
         ),
         Dataset(
             "efs", "AmazonEFS", "efs-pricing.json", extract_efs_rates, "flat",
             frozenset({"Storage", "Provisioned Throughput"}),
             "USD per GB per month; throughput USD per MiBps-month",
             {**_ON_DEMAND, "usageType": sorted(_EFS_STORAGE_KEYS) + [_EFS_THROUGHPUT_USAGE]},
-            _identity,
         ),
         Dataset(
             "fsx", "AmazonFSx", "fsx-pricing.json", extract_fsx_rates, "flat",
             frozenset({"Storage"}), "USD per GB per month (storage and backup only)",
             {**_ON_DEMAND, "Product Family": "Storage",
              "rate_key": "File system type|Deployment option|Storage type|Storage tier|usageType"},
-            _fsx_legacy_view,
         ),
         Dataset(
             "elasticache", "AmazonElastiCache", "elasticache-pricing.json",
@@ -1747,14 +1861,6 @@ def build_snapshots(
             snapshot["record_count"] = sum(len(block) for block in accumulator.values())
             snapshot["provenance"] = provenance
             snapshot["regions"] = {r: accumulator[r] for r in sorted(accumulator)}
-            if dataset.legacy_view is not None:
-                snapshot["legacy_rates_region"] = "us-east-1"
-                snapshot["legacy_rates_note"] = (
-                    "Compatibility view of the us-east-1 rows for exporters that have not "
-                    "yet moved to the per-Region 'regions' block. Every value is a "
-                    "published feed row; it is removed when the exporters are migrated."
-                )
-                snapshot["rates"] = dataset.legacy_view(accumulator.get("us-east-1", {}))
         snapshots[dataset.name] = snapshot
     return snapshots
 
@@ -1803,12 +1909,13 @@ def cache_dir() -> Path:
     return base
 
 
-def _cache_file(offer_code: str, feed_version: str) -> Path:
-    return cache_dir() / f"{offer_code}-{feed_version}.json"
+def _cache_file(offer_code: str, feed_version: str, regions: tuple[str, ...] = ()) -> Path:
+    suffix = "".join(f"-{region}" for region in sorted(regions))
+    return cache_dir() / f"{offer_code}-{feed_version}{suffix}.json"
 
 
 def load_cached_snapshot(
-    offer_code: str, feed_version: str, ttl_hours: float
+    offer_code: str, feed_version: str, ttl_hours: float, regions: tuple[str, ...] = ()
 ) -> dict[str, Any] | None:
     """
     Return a cached snapshot for this exact feed version, or None.
@@ -1817,7 +1924,7 @@ def load_cached_snapshot(
     stale entry regardless of TTL. The TTL only bounds how long a still-current
     version is reused without re-checking.
     """
-    path = _cache_file(offer_code, feed_version)
+    path = _cache_file(offer_code, feed_version, regions)
     try:
         if not path.is_file():
             return None
@@ -1835,6 +1942,9 @@ def load_cached_snapshot(
     if snapshot.get("provenance", {}).get("feed_version") != feed_version:
         _LOG.warning("Pricing cache %s does not carry feed version %s", path, feed_version)
         return None
+    if regions and sorted(snapshot.get("provenance", {}).get("regions") or []) != sorted(regions):
+        _LOG.warning("Pricing cache %s does not carry Regions %s", path, list(regions))
+        return None
     return snapshot
 
 
@@ -1843,7 +1953,8 @@ def store_cached_snapshot(offer_code: str, snapshot: dict[str, Any]) -> None:
     feed_version = snapshot.get("provenance", {}).get("feed_version")
     if not feed_version:
         return
-    path = _cache_file(offer_code, feed_version)
+    regions = tuple(snapshot.get("provenance", {}).get("regions") or ())
+    path = _cache_file(offer_code, feed_version, regions)
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         temp = path.with_suffix(".json.tmp")
@@ -1885,12 +1996,119 @@ def _bundled_provenance(snapshot: dict[str, Any], reason: str) -> dict[str, Any]
     return existing
 
 
+_REFERENCE_CACHE: dict[str, dict[str, Any] | None] = {}
+_REFERENCE_LOCK = threading.Lock()
+
+
+def load_reference_snapshot(dataset_name: str) -> dict[str, Any] | None:
+    """
+    Read (once per process) the bundled ``reference/`` file for one dataset.
+
+    Returns None when the dataset is unknown or the file is unreadable; the
+    caller must then report "no pricing", never treat it as a zero price.
+    """
+    dataset = DATASETS.get(dataset_name)
+    if dataset is None:
+        return None
+    with _REFERENCE_LOCK:
+        if dataset_name in _REFERENCE_CACHE:
+            return _REFERENCE_CACHE[dataset_name]
+        path = _REFERENCE_DIR / dataset.filename
+        try:
+            with path.open(encoding="utf-8") as handle:
+                loaded: dict[str, Any] | None = json.load(handle)
+        except (OSError, ValueError) as exc:
+            _LOG.warning("Cannot read bundled pricing snapshot %s: %s", path, exc)
+            loaded = None
+        _REFERENCE_CACHE[dataset_name] = loaded
+        return loaded
+
+
+def _reference_provenance(
+    dataset_name: str, snapshot: dict[str, Any] | None, region: str, rows: int
+) -> dict[str, Any]:
+    """Provenance for a read of one Region of a bundled file."""
+    if snapshot is None:
+        return {
+            "source": SOURCE_UNAVAILABLE,
+            "dataset": dataset_name,
+            "region": region,
+            "region_rows": 0,
+            "fallback_reason": f"bundled snapshot for {dataset_name} unreadable",
+        }
+    provenance = dict(snapshot.get("provenance") or {})
+    provenance["source"] = SOURCE_BUNDLED
+    provenance["snapshot_date"] = snapshot.get("snapshot_date", "")
+    provenance.setdefault("dataset", dataset_name)
+    provenance["region"] = region
+    provenance["region_rows"] = rows
+    provenance.pop("fallback_reason", None)
+    return provenance
+
+
+def flat_region_rates(dataset_name: str, region: str) -> tuple[dict[str, float], dict[str, Any]]:
+    """
+    Rates of one Region from a flat bundled file (EBS, NAT gateway, S3, ...).
+
+    Only that Region's own rows are returned. A Region with no row yields ``{}``
+    -- never another Region's or partition's rate -- and a withheld (``null``)
+    key is dropped, so a caller's ``.get(key)`` is None exactly when the feed
+    has no single unambiguous price.
+
+    Returns:
+        ``(rates, provenance)``; ``provenance['region_rows']`` is the number of
+        rates found, 0 meaning the cost note must say there is no price.
+    """
+    snapshot = load_reference_snapshot(dataset_name)
+    block = ((snapshot or {}).get("regions") or {}).get(region) or {}
+    rates = {key: value for key, value in block.items() if value is not None}
+    return rates, _reference_provenance(dataset_name, snapshot, region, len(rates))
+
+
+def record_region_pricing(
+    dataset_name: str, region: str
+) -> tuple[dict[str, dict[str, Any]], dict[str, Any]]:
+    """
+    One Region's price block per instance type from a records bundled file.
+
+    Returns ``({type: region_block}, provenance)`` with only the types the feed
+    prices in that Region. Types or Regions with no row are simply absent.
+    """
+    snapshot = load_reference_snapshot(dataset_name)
+    out: dict[str, dict[str, Any]] = {}
+    for name, info in ((snapshot or {}).get("records") or {}).items():
+        block = (info.get("pricing") or {}).get(region)
+        if block:
+            out[name] = block
+    return out, _reference_provenance(dataset_name, snapshot, region, len(out))
+
+
+def region_cost_note(provenance: dict[str, Any], today: datetime.date | None = None) -> str:
+    """
+    The ``Cost Note`` for an estimate priced from one Region's rows.
+
+    Names the Region, the source and the snapshot date, carries the stale
+    warning, and says outright when the Region has no rows so no price was
+    produced (rather than silently showing another Region's).
+    """
+    region = provenance.get("region") or "this Region"
+    source_note = provenance_note(provenance, today)
+    if provenance.get("source") == SOURCE_UNAVAILABLE:
+        return f"Not estimated: no price data available ({source_note})"
+    if not provenance.get("region_rows"):
+        return (
+            f"Not estimated: the AWS price feed snapshot has no rows for {region} "
+            f"({source_note})"
+        )
+    return f"Estimate ({region} pricing; {source_note})"
+
+
 # =============================================================================
 # SINGLE ENTRY POINT
 # =============================================================================
 
 _PRICING_LOCK = threading.Lock()
-_PRICING_CACHE: dict[str, tuple[dict[str, Any], dict[str, Any]]] = {}
+_PRICING_CACHE: dict[tuple[str, tuple[str, ...]], tuple[dict[str, Any], dict[str, Any]]] = {}
 
 
 def get_pricing(
@@ -1900,6 +2118,7 @@ def get_pricing(
     max_feed_bytes: int = DEFAULT_MAX_FEED_BYTES,
     timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS,
     max_seconds: float = DEFAULT_MAX_SECONDS,
+    regions: tuple[str, ...] | list[str] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """
     Return ``(records, provenance)`` for one offer -- the only pricing entry point.
@@ -1928,6 +2147,12 @@ def get_pricing(
             serves no compression, so this is literal wire bytes.
         timeout_seconds: Per-socket connect/read timeout.
         max_seconds: Wall-clock budget for the whole fetch.
+        regions: Region(s) to fetch live -- the Region(s) being scanned. Each
+            Region has its own feed file (EC2 is ~200-300 MB per Region), so
+            only these are streamed. Default :data:`FEED_REGIONS`. The bundled
+            fallback always carries every Region, so a failed live fetch never
+            leaves the scanned Region unpriced. A live snapshot carries rows
+            for the requested Regions only.
 
     Returns:
         ``(records, provenance)``. ``records`` is ``{}`` only when the bundled
@@ -1935,9 +2160,11 @@ def get_pricing(
         must treat an empty map as "no pricing", never as "nothing costs
         anything".
     """
+    wanted = tuple(sorted(set(regions))) if regions else FEED_REGIONS
+    key = (offer_code, wanted)
     with _PRICING_LOCK:
-        if offer_code in _PRICING_CACHE:
-            return _PRICING_CACHE[offer_code]
+        if key in _PRICING_CACHE:
+            return _PRICING_CACHE[key]
 
         result = _resolve_pricing(
             offer_code,
@@ -1946,8 +2173,9 @@ def get_pricing(
             max_feed_bytes,
             timeout_seconds,
             max_seconds,
+            wanted,
         )
-        _PRICING_CACHE[offer_code] = result
+        _PRICING_CACHE[key] = result
         return result
 
 
@@ -1958,6 +2186,7 @@ def _resolve_pricing(
     max_feed_bytes: int,
     timeout_seconds: float,
     max_seconds: float,
+    regions: tuple[str, ...] = FEED_REGIONS,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     bundled = load_bundled_snapshot(offer_code)
 
@@ -1967,13 +2196,13 @@ def _resolve_pricing(
     deadline = time.monotonic() + max_seconds
     try:
         version, publication_date = resolve_current_version(
-            offer_code, FEED_REGIONS[0], timeout_seconds
+            offer_code, regions[0], timeout_seconds
         )
     except FeedError as exc:
         _LOG.info("Price feed unreachable for %s (%s) -- using bundled snapshot", offer_code, exc)
         return _bundled_result(bundled, "price feed unreachable")
 
-    cached = load_cached_snapshot(offer_code, version, cache_ttl_hours)
+    cached = load_cached_snapshot(offer_code, version, cache_ttl_hours, regions)
     if cached is not None:
         provenance = dict(cached.get("provenance") or {})
         provenance["source"] = SOURCE_CACHED_FEED
@@ -1982,7 +2211,7 @@ def _resolve_pricing(
     try:
         total_bytes = sum(
             feed_content_length(offer_code, version, region, timeout_seconds)
-            for region in FEED_REGIONS
+            for region in regions
         )
     except FeedError as exc:
         _LOG.info("Cannot size price feed for %s (%s) -- using bundled snapshot", offer_code, exc)
@@ -2003,7 +2232,7 @@ def _resolve_pricing(
 
     try:
         snapshot = build_snapshot(
-            offer_code, FEED_REGIONS, timeout_seconds, max_seconds=remaining
+            offer_code, regions, timeout_seconds, max_seconds=remaining
         )
     except FeedError as exc:
         _LOG.info("Price feed fetch failed for %s (%s) -- using bundled snapshot", offer_code, exc)

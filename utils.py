@@ -6365,41 +6365,6 @@ if TYPE_CHECKING:
 _REFERENCE_DIR = Path(__file__).parent / "reference"
 
 
-def _load_pricing_json(filename: str, default: dict[str, float]) -> dict[str, float]:
-    """
-    Load a flat key→value pricing dict from a JSON file in reference/.
-
-    The JSON file must have a top-level ``rates`` object whose values are
-    floats.  Falls back to ``default`` on any I/O or parse error.
-
-    Args:
-        filename: JSON filename inside reference/ (e.g. 's3-pricing.json')
-        default:  Fallback dict returned on error
-
-    Returns:
-        Dict mapping rate keys → float values
-    """
-    json_path = _REFERENCE_DIR / filename
-    try:
-        with json_path.open(encoding="utf-8") as fh:
-            data = json.load(fh)
-        rates = data.get("rates", {})
-        if rates:
-            return {k: float(v) for k, v in rates.items()}
-        logging.getLogger("stratusscan.utils").warning(
-            "Pricing JSON %s has no 'rates' key — using built-in defaults", filename
-        )
-    except FileNotFoundError:
-        logging.getLogger("stratusscan.utils").warning(
-            "Pricing JSON not found: %s — using built-in defaults", json_path
-        )
-    except Exception as exc:  # noqa: BLE001
-        logging.getLogger("stratusscan.utils").warning(
-            "Error reading pricing JSON %s: %s — using built-in defaults", filename, exc
-        )
-    return default
-
-
 # =============================================================================
 # PRICING FEED ACCESS (Issue #297)
 # =============================================================================
@@ -6595,7 +6560,9 @@ def cost_explorer_month_window(
     return periods
 
 
-def get_pricing_data(offer_code: str) -> tuple[dict[str, Any], dict[str, Any]]:
+def get_pricing_data(
+    offer_code: str, region: Optional[str] = None
+) -> tuple[dict[str, Any], dict[str, Any]]:
     """
     Return ``(records, provenance)`` for one AWS offer code.
 
@@ -6615,6 +6582,9 @@ def get_pricing_data(offer_code: str) -> tuple[dict[str, Any], dict[str, Any]]:
 
     Args:
         offer_code: AWS offer code, e.g. ``"AmazonEC2"``.
+        region: The Region being scanned. Only that Region's feed file is
+            fetched live (each is ~200-300 MB for EC2); the bundled fallback
+            carries every Region. Omitted, the legacy default pair is fetched.
 
     Returns:
         ``(records, provenance)``. ``records`` is empty only when the bundled
@@ -6633,6 +6603,7 @@ def get_pricing_data(offer_code: str) -> tuple[dict[str, Any], dict[str, Any]]:
             max_feed_bytes=int(settings["max_feed_bytes"]),
             timeout_seconds=float(settings["timeout_seconds"]),
             max_seconds=float(settings["max_seconds"]),
+            regions=(region,) if region else None,
         )
     except Exception as exc:  # noqa: BLE001 - pricing must never sink an export
         logging.getLogger("stratusscan.utils").warning(
@@ -6644,17 +6615,69 @@ def get_pricing_data(offer_code: str) -> tuple[dict[str, Any], dict[str, Any]]:
         }
 
 
+_STALE_WARNED: set[str] = set()
+
+
 def pricing_provenance_note(provenance: dict[str, Any]) -> str:
     """
     Render a provenance block as one phrase for a workbook's ``Cost Note``.
 
-    Exporters append this to their existing cost note so a reader can tell, per
-    row, whether a figure came from a live feed version or a bundled snapshot.
-    Issue #296 went unnoticed for seven months because no export said.
+    Names the source and snapshot date (``MM.DD.YYYY``). A bundled snapshot
+    older than 60 days (#323) carries a stale warning in the phrase, and the
+    warning is logged once per snapshot per run. Old prices are still shown,
+    never passed off as current.
     """
     import pricing_feed
 
-    return pricing_feed.provenance_note(provenance or {})
+    provenance = provenance or {}
+    warning = pricing_feed.stale_warning(provenance)
+    if warning:
+        key = f"{provenance.get('dataset') or provenance.get('offer_code') or ''}:{warning}"
+        if key not in _STALE_WARNED:
+            _STALE_WARNED.add(key)
+            log_warning(warning)
+    return pricing_feed.provenance_note(provenance)
+
+
+def bundled_flat_pricing(dataset: str, region: str) -> tuple[dict[str, float], dict[str, Any]]:
+    """
+    One Region's rates from a flat bundled price file (EBS, NAT, S3, EFS, FSx, ...).
+
+    Only the scanned Region's own rows are returned. A Region with no row gives
+    ``{}`` -- never another Region's or partition's rate (#323). Pair with
+    :func:`pricing_cost_note` for the workbook note.
+    """
+    import pricing_feed
+
+    return pricing_feed.flat_region_rates(dataset, region)
+
+
+def bundled_record_pricing(
+    dataset: str, region: str
+) -> tuple[dict[str, dict[str, Any]], dict[str, Any]]:
+    """
+    One Region's price block per instance type from a bundled records file.
+
+    ``{type: block}`` holds only the types the AWS price feed prices in that
+    Region. Pair with :func:`pricing_cost_note`.
+    """
+    import pricing_feed
+
+    return pricing_feed.record_region_pricing(dataset, region)
+
+
+def pricing_cost_note(provenance: dict[str, Any]) -> str:
+    """
+    The ``Cost Note`` for an estimate from one Region's rows.
+
+    Says which Region was priced, the source and snapshot date, the stale
+    warning when it applies, and outright that no price was produced when the
+    Region has no feed rows. Logs the stale warning once per run.
+    """
+    import pricing_feed
+
+    pricing_provenance_note(provenance)  # logs the stale warning once
+    return pricing_feed.region_cost_note(provenance or {})
 
 
 _INSTANCE_SPECS_LOCK = threading.Lock()
@@ -6750,85 +6773,68 @@ def estimate_s3_monthly_cost(
     total_size_gb: float,
     storage_class: str = "STANDARD",
     requests_per_month: Optional[int] = None,
+    region: str = "us-east-1",
 ) -> dict[str, Any]:
     """
-    Estimate monthly cost for S3 storage.
+    Estimate monthly storage cost for S3 from the AWS price feed snapshot.
 
-    This provides rough cost estimates for S3 buckets. For accurate pricing,
-    consult AWS Pricing Calculator or AWS Cost Explorer.
+    The rate is the first-tier USD/GB-month row the AWS Price List feed
+    publishes for ``region`` and ``storage_class`` (``reference/s3-pricing.json``).
+    A class or Region with no row yields ``None`` costs and says why in
+    ``note``; there is no fallback rate (#323).
+
+    Request charges and the Intelligent-Tiering monitoring fee are not priced:
+    they are different feed rows no bundled file carries, so they are reported
+    as ``None`` rather than estimated from a remembered rate.
 
     Args:
-        total_size_gb: Total storage size in GB
-        storage_class: S3 storage class ('STANDARD', 'INTELLIGENT_TIERING', 'GLACIER', etc.)
-        requests_per_month: Optional number of requests per month
+        total_size_gb: Total storage size in GB.
+        storage_class: S3 storage class key ('STANDARD', 'GLACIER', ...).
+        requests_per_month: Accepted for compatibility; requests are not priced.
+        region: Region whose rate applies. Defaults to ``us-east-1``; callers
+            pricing a bucket must pass the bucket's Region.
 
     Returns:
-        dict: Cost breakdown with storage, request, and total costs
-
-    Example:
-        >>> cost = estimate_s3_monthly_cost(1000, 'STANDARD')
-        >>> print(f"Estimated monthly cost: ${cost['total']:.2f}")
-
-    Note:
-        - Uses approximate pricing for us-east-1 region
-        - Does not include data transfer costs
-        - Request costs are minimal unless very high volume
+        dict with ``storage_cost``, ``request_cost``, ``monitoring_cost`` and
+        ``total`` (``None`` when no rate exists), ``storage_class``, ``region``
+        and ``note`` (source and snapshot date, or why nothing was priced).
     """
-    # S3 storage pricing per GB/month (us-east-1)
-    _s3_defaults: dict[str, float] = {
-        "STANDARD": 0.023,
-        "INTELLIGENT_TIERING": 0.023,
-        "STANDARD_IA": 0.0125,
-        "ONEZONE_IA": 0.01,
-        "GLACIER": 0.004,
-        "GLACIER_IR": 0.0036,
-        "DEEP_ARCHIVE": 0.00099,
-    }
-    storage_pricing = _load_pricing_json("s3-pricing.json", _s3_defaults)
+    rates, provenance = bundled_flat_pricing("s3", region)
+    rate = rates.get(storage_class)
+    note = pricing_cost_note(provenance)
 
-    # Request pricing (per 1,000 requests)
-    request_pricing = {
-        "STANDARD": {"PUT": 0.005, "GET": 0.0004},
-        "INTELLIGENT_TIERING": {"PUT": 0.005, "GET": 0.0004},
-    }
-
-    # Calculate storage cost
-    storage_price_per_gb = storage_pricing.get(storage_class, 0.023)
-    monthly_storage_cost = total_size_gb * storage_price_per_gb
-
-    # Calculate request costs (if provided)
-    monthly_request_cost = 0.0
-    if requests_per_month and storage_class in request_pricing:
-        put_requests = requests_per_month * 0.5
-        get_requests = requests_per_month * 0.5
-
-        put_cost = (put_requests / 1000) * request_pricing[storage_class]["PUT"]
-        get_cost = (get_requests / 1000) * request_pricing[storage_class]["GET"]
-
-        monthly_request_cost = put_cost + get_cost
-
-    # Add monitoring fee for Intelligent-Tiering
-    monitoring_cost = 0.0
-    if storage_class == "INTELLIGENT_TIERING":
-        # $0.0025 per 1,000 objects monitored
-        estimated_objects = (total_size_gb * 1024) / 10
-        monitoring_cost = (estimated_objects / 1000) * 0.0025
-
-    total_cost = monthly_storage_cost + monthly_request_cost + monitoring_cost
-
-    result = {
-        "storage_cost": round(monthly_storage_cost, 2),
-        "request_cost": round(monthly_request_cost, 2),
-        "monitoring_cost": round(monitoring_cost, 2),
-        "total": round(total_cost, 2),
-        "storage_class": storage_class,
-        "note": "Approximate estimate - does not include data transfer costs",
-    }
+    if rate is None:
+        reason = (
+            f"Not estimated: no AWS price feed row for S3 {storage_class} in {region}"
+        )
+        result: dict[str, Any] = {
+            "storage_cost": None,
+            "request_cost": None,
+            "monitoring_cost": None,
+            "total": None,
+            "storage_class": storage_class,
+            "region": region,
+            "note": f"{reason} ({note})",
+        }
+    else:
+        storage_cost = round(total_size_gb * rate, 2)
+        result = {
+            "storage_cost": storage_cost,
+            "request_cost": None,
+            "monitoring_cost": None,
+            "total": storage_cost,
+            "storage_class": storage_class,
+            "region": region,
+            "note": (
+                f"Storage only; requests, monitoring and data transfer are not priced. {note}"
+            ),
+        }
 
     logging.getLogger("stratusscan.utils").debug(
-        "S3 cost estimate for %.1fGB (%s): $%.2f/month",
+        "S3 cost estimate for %.1fGB (%s, %s): %s",
         total_size_gb,
         storage_class,
+        region,
         result["total"],
     )
     return result
@@ -6837,52 +6843,53 @@ def estimate_s3_monthly_cost(
 def calculate_nat_gateway_monthly_cost(
     hours_per_month: int = 730,
     data_processed_gb: float = 0.0,
+    region: str = "us-east-1",
 ) -> dict[str, Any]:
     """
-    Calculate monthly cost for NAT Gateway.
+    Calculate monthly cost for a NAT gateway from the AWS price feed snapshot.
 
-    NAT Gateways have both hourly and data processing charges.
+    Uses the ``region`` rows of ``reference/natgw-pricing.json`` (hourly and
+    per-GB processed). A Region with no NAT gateway rows yields ``None`` costs
+    and a note saying so; no other Region's rate is substituted (#323).
 
     Args:
-        hours_per_month: Number of hours the NAT Gateway is running (default: 730 for full month)
-        data_processed_gb: Amount of data processed in GB per month
+        hours_per_month: Hours the gateway runs (730 for a full month).
+        data_processed_gb: GB processed per month.
+        region: Region whose rates apply. Callers must pass the gateway's Region.
 
     Returns:
-        dict: Cost breakdown with hourly, data processing, and total costs
-
-    Example:
-        >>> cost = calculate_nat_gateway_monthly_cost(730, 500)
-        >>> print(f"Estimated monthly cost: ${cost['total']:.2f}")
-
-    Note:
-        - Uses pricing for us-east-1 region
-        - Actual pricing varies by region
-        - Each NAT Gateway incurs these costs independently
+        dict with ``hourly_cost``, ``data_processing_cost``, ``total`` (``None``
+        when the Region has no rates), ``hours``, ``data_processed_gb``,
+        ``region`` and ``note``.
     """
-    # NAT Gateway pricing (us-east-1)
-    _natgw_defaults: dict[str, float] = {
-        "hourly": 0.045,
-        "data_processing_per_gb": 0.045,
-    }
-    natgw_pricing = _load_pricing_json("natgw-pricing.json", _natgw_defaults)
-    hourly_rate = natgw_pricing.get("hourly", 0.045)
-    data_processing_rate = natgw_pricing.get("data_processing_per_gb", 0.045)
+    rates, provenance = bundled_flat_pricing("natgw", region)
+    hourly_rate = rates.get("hourly")
+    processing_rate = rates.get("data_processing_per_gb")
+    note = pricing_cost_note(provenance)
 
-    hourly_cost = hours_per_month * hourly_rate
-    data_processing_cost = data_processed_gb * data_processing_rate
-
-    total_cost = hourly_cost + data_processing_cost
+    hourly_cost = None if hourly_rate is None else round(hours_per_month * hourly_rate, 2)
+    processing_cost = (
+        None if processing_rate is None else round(data_processed_gb * processing_rate, 2)
+    )
+    total = (
+        None
+        if hourly_cost is None or processing_cost is None
+        else round(hourly_cost + processing_cost, 2)
+    )
 
     result = {
-        "hourly_cost": round(hourly_cost, 2),
-        "data_processing_cost": round(data_processing_cost, 2),
-        "total": round(total_cost, 2),
+        "hourly_cost": hourly_cost,
+        "data_processing_cost": processing_cost,
+        "total": total,
         "hours": hours_per_month,
         "data_processed_gb": data_processed_gb,
+        "region": region,
+        "note": note,
     }
 
     logging.getLogger("stratusscan.utils").debug(
-        "NAT Gateway cost: $%.2f/month (%dh, %.1fGB)",
+        "NAT Gateway cost (%s): %s/month (%dh, %.1fGB)",
+        region,
         result["total"],
         hours_per_month,
         data_processed_gb,

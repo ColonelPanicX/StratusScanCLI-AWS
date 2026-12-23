@@ -22,7 +22,6 @@ Features:
 Note: Requires ec2:DescribeHosts and ec2:DescribeHostReservations permissions
 """
 
-import json
 import sys
 from pathlib import Path
 from typing import Any
@@ -50,28 +49,34 @@ args = utils.parse_script_args("Export EC2 Dedicated Hosts to Excel")
 utils.setup_logging('ec2-dedicated-hosts-export')
 
 
-def _load_dedicated_host_pricing() -> dict[str, dict[str, float]]:
-    """Load per-family dedicated host on-demand rates (us-east-1).
+def _load_dedicated_host_pricing(
+    region: str = 'us-east-1',
+) -> tuple[dict[str, dict[str, float]], dict[str, Any]]:
+    """Load per-family dedicated host on-demand rates for ``region``.
 
-    Returns dict: {family: {'hourly': float, 'monthly': float}}
+    Only the scanned Region's own AWS price feed rows are used (#323).
+
+    Returns ``({family: {'hourly': float, 'monthly': float}}, provenance)``.
     """
-    pricing_file = Path(__file__).parent.parent / 'reference' / 'dedicated-host-pricing.json'
-    try:
-        with open(pricing_file, encoding='utf-8') as fh:
-            data = json.load(fh)
-        rates = data.get('rates', {})
-        return {
-            family: {
-                'hourly': float(v['on_demand_hourly_usd']),
-                'monthly': float(v['on_demand_monthly_usd']),
-            }
-            for family, v in rates.items()
+    block, provenance = utils.bundled_flat_pricing('dedicated_host', region)
+    pricing = {
+        family: {
+            'hourly': float(v['on_demand_hourly_usd']),
+            'monthly': float(v['on_demand_monthly_usd']),
         }
-    except Exception:
-        return {}
+        for family, v in block.items()
+        if isinstance(v, dict)
+        and v.get('on_demand_hourly_usd') is not None
+        and v.get('on_demand_monthly_usd') is not None
+    }
+    provenance = dict(provenance)
+    provenance['region_rows'] = len(pricing)
+    return pricing, provenance
 
 
-def _build_host_row(host: dict, region: str, host_pricing: dict, is_govcloud: bool) -> dict[str, Any]:
+def _build_host_row(
+    host: dict, region: str, host_pricing: dict, is_govcloud: bool = False, rate_note: str = ''
+) -> dict[str, Any]:
     """Build a single dedicated-host export row from a describe_hosts entry."""
     # Extract capacity information
     available_capacity = host.get('AvailableCapacity', {})
@@ -111,11 +116,10 @@ def _build_host_row(host: dict, region: str, host_pricing: dict, is_govcloud: bo
         cost_note = 'Host released; no longer billed'
     elif family_pricing:
         monthly_cost = family_pricing['monthly']
-        gc_note = ' (us-east-1 rates; GovCloud may differ)' if is_govcloud else ''
-        cost_note = f'Estimate: flat per-host rate × 730 hr/mo{gc_note}'
+        cost_note = f'Estimate: flat per-host rate x 730 hr/mo. {rate_note}'.strip()
     else:
         monthly_cost = 'N/A'
-        cost_note = f'Family {instance_family!r} not in pricing data'
+        cost_note = f'Family {instance_family!r} has no rate for {region} in the price feed snapshot. {rate_note}'.strip()
 
     return {
         'Region': region,
@@ -168,7 +172,8 @@ def _scan_dedicated_hosts_region(region: str) -> list[dict[str, Any]]:
         return []
 
     ec2 = utils.get_boto3_client('ec2', region_name=region)
-    host_pricing = _load_dedicated_host_pricing()
+    host_pricing, host_provenance = _load_dedicated_host_pricing(region)
+    rate_note = utils.pricing_cost_note(host_provenance)
     is_govcloud = utils.detect_partition(region) == 'aws-us-gov'
 
     hosts = []
@@ -176,7 +181,7 @@ def _scan_dedicated_hosts_region(region: str) -> list[dict[str, Any]]:
     for page in paginator.paginate():
         for host in page.get('Hosts', []):
             try:
-                hosts.append(_build_host_row(host, region, host_pricing, is_govcloud))
+                hosts.append(_build_host_row(host, region, host_pricing, is_govcloud, rate_note))
             except Exception as e:
                 # One malformed host is skipped, not fatal to the region.
                 utils.log_error(

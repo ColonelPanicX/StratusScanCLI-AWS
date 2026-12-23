@@ -2,9 +2,8 @@
 
 Where every cost figure in a StratusScan workbook comes from, which resources
 and Regions are covered, and what is deliberately blank. Maintained with
-`tools/refresh_pricing.py`; written for Issue #323 (phase 1: data and
-extractors). The exporters are moved onto per-Region pricing in phase 2, so the
-"Exporter today" column says what each one does *now*.
+`tools/refresh_pricing.py`; written for Issue #323. Phase 1 generated the data;
+phase 2 (this revision) moves every exporter onto the scanned Region's own rows.
 
 ## Rules
 
@@ -18,11 +17,20 @@ extractors). The exporters are moved onto per-Region pricing in phase 2, so the
   Custom for RDS, Hosting for Notebook). A rate with no feed row is absent
   (instance tables) or `null`, and the exporter shows `N/A`.
 - **Two paths to a rate.** EC2 and RDS *instance* rates are read from the live
-  feed at run time (`pricing_feed.get_pricing`, cached by feed version) and fall
-  back to the bundled snapshot when the network is unavailable, with the reason
-  in the `Cost Note`. Everything else reads the bundled snapshot in
-  `reference/` directly. Disable the network with
+  feed at run time for the **scanned Region only** (`pricing_feed.get_pricing(...,
+  regions=(region,))`, cached per feed version and Region) and fall back to the
+  bundled snapshot when the network is unavailable, with the reason in the
+  `Cost Note`. Everything else reads the bundled snapshot in `reference/`
+  directly. Why live stays limited to those two: they carry the largest line
+  items and an EC2 Region file is 200-300 MB, so each extra live offer adds a
+  run-time download the 180 s budget cannot always afford; the other 13 datasets
+  are small, change slowly, and the monthly refresh job keeps the bundled copy
+  current, with a stale warning if it is not. Disable the network with
   `STRATUSSCAN_PRICING_LIVE_FEED=0`.
+- **Source and date on every estimate.** Each `Cost Note` carries
+  `AWS price feed, snapshot MM.DD.YYYY (bundled | live | cached)`. A bundled
+  snapshot older than 60 days adds `STALE PRICES: ... N days old`, and the same
+  warning is logged once per run. Old prices are still shown.
 - **Every snapshot names its source.** Each `reference/*-pricing.json` carries
   `source`, `snapshot_date` (UTC date it was pulled), and a `provenance` block:
   offer, dataset, feed version per Region, publication date, the Regions pulled,
@@ -62,64 +70,46 @@ dataset. An offer that does not publish a Region (Neptune in six Regions,
 DocumentDB in three, FSx and SageMaker in `sa-west-1`) has no row there and is
 listed under `regions_not_published` in the file's provenance.
 
-## Compatibility blocks (removed in phase 2)
+## SageMaker components
 
-The exporters have not moved to per-Region reads yet, so the regenerated files
-keep exactly what they read today, each value still a published row:
-
-- Flat files (`ebs`, `natgw`, `dedicated-host`, `s3`, `efs`, `fsx`) carry a
-  top-level `rates` block equal to the `us-east-1` rows plus
-  `legacy_rates_region` and `legacy_rates_note`. The per-Region data is in
-  `regions`.
-- `fsx` legacy keys (`WINDOWS_SSD`, ...) point at the Single-AZ base row, as the
-  hand-built file did; a Multi-AZ file system is therefore still priced at the
-  Single-AZ row until phase 2. Keys with no such row are omitted.
-- `sagemaker` records carry the single `on_demand_hourly_usd` /
-  `on_demand_monthly_usd` only where every published component (notebook,
-  training, hosting, processing, batch transform) has the same price for that
-  type and Region. Where components differ the field is absent and the exporter
-  shows N/A instead of using one component's rate for another.
+`sagemaker` records carry per-component rates (`notebook_`, `training_`,
+`hosting_`, `processing_`, `batch_transform_` `on_demand_*`). The exporters read
+the component that matches the resource (notebook instances, training jobs,
+endpoints); the single `on_demand_*` field exists only where every component
+agrees and is not used by an exporter.
 
 ## Gap inventory (resource x Region x source)
 
-*Exporter today* is what the code at this change does. *Data now* is what the
-regenerated file supports once the exporter reads the per-Region block (phase 2).
-"Stand-in" means the rate of a different Region is used.
+After phase 2 every priced exporter reads only the scanned Region's rows. A
+Region or type with no row exports `N/A`, and the `Cost Note` says "no rows for
+<Region>" or "no rate for this type in <Region>". No exporter substitutes
+`us-east-1`, `us-gov-west-1` or any other Region.
 
-| Exporter / resource | Exporter today | Data now |
+| Exporter / resource | Source | Notes |
 |---|---|---|
-| `ec2_export.py` - instance, Linux/Windows on-demand, reserved 1yr | **Live feed**, fallback bundled. `us-east-1` rates for every commercial Region, `us-gov-west-1` for the GovCloud partition (stand-in) | Per-Region rows for all 37 Regions (bundled); live path still pulls `us-east-1` and `us-gov-west-1` only |
-| `ec2_export.py` - attached EBS volumes | Bundled `ebs-pricing.json`, `us-east-1` for **all** Regions incl. GovCloud (stand-in) | Per-Region `gp2/gp3/io1/io2/st1/sc1/standard` |
-| `eks_export.py` - node cost | Bundled `ec2-pricing.json` Linux on-demand, partition stand-in; not live | Per-Region |
-| `ebs_volumes_export.py` - volume storage | Bundled `us-east-1` for **all** Regions incl. GovCloud (stand-in) | Per-Region |
-| `rds_export.py` - instance | **Live feed**, fallback bundled; partition stand-in as for EC2 | Per-Region rows (37 Regions) |
-| `rds_export.py` - storage | **Wrong source**: EBS rates from `ebs-pricing.json` (#319) | `rds-storage-pricing.json`: RDS's own Single-AZ / Multi-AZ / Aurora storage rows per Region |
-| `s3_export.py` - bucket size (Standard only) | Bundled `us-east-1` Standard for all Regions incl. GovCloud (stand-in) | Per-Region, 12 classes |
-| `utils.estimate_s3_monthly_cost` - other classes | Bundled `us-east-1`; unknown class falls back to a hardcoded `0.023` (see No feed row) | Per-Region |
-| `efs_export.py` | Bundled `us-east-1` for all Regions incl. GovCloud (stand-in); storage only | Per-Region storage + provisioned throughput |
-| `fsx_export.py` | Bundled `us-east-1` Single-AZ-equivalent row for every deployment type and Region (stand-in); storage only | Per-Region rows keyed by file system / deployment / storage type / tier |
-| `vpc_data_export.py` - NAT gateway | Bundled `us-east-1` hourly for all Regions incl. GovCloud (stand-in); the `Cost Note` does not say so | Per-Region hourly and per-GB |
-| `ec2_dedicated_hosts_export.py` | Bundled `us-east-1` per-family host rate for all Regions; GovCloud note says "may differ" | Per-Region per-family |
-| `elasticache_export.py` | Bundled; `us-east-1` for any commercial Region, `us-gov-west-1` for GovCloud (partition stand-in) | Per-Region, three engines |
-| `opensearch_export.py` | Bundled; partition stand-in | Per-Region; data nodes only |
-| `redshift_export.py` | Bundled; partition stand-in | Per-Region |
-| `neptune_export.py`, `documentdb_export.py` | Bundled; partition stand-in; GovCloud was `null` in the old files | Per-Region, Standard and I/O-Optimized |
-| `sagemaker_export.py` | Bundled; partition stand-in; one rate per type applied to notebooks, training and endpoints; GovCloud was `null` | Per-Region, per component (notebook, training, hosting, processing, batch transform) |
-
-Net effect of regenerating the data without touching the exporters: every
-exporter now reads values that are published rows rather than hand-assembled or
-scaled numbers, and GovCloud rates exist for Neptune, DocumentDB, SageMaker,
-OpenSearch and ElastiCache where the old files held `null`. The stand-in
-behaviour (commercial Regions priced from `us-east-1`) is unchanged until
-phase 2.
+| `ec2_export.py` instance | Live feed for the scanned Region, bundled fallback | Priced only when `PlatformDetails` is exactly `Linux/UNIX` or `Windows`; Red Hat, SUSE, Ubuntu Pro, SQL Server and BYOL platforms are N/A (X-H39) |
+| `ec2_export.py` attached EBS | `ebs-pricing.json`, scanned Region | Storage GB only |
+| `eks_export.py` nodes | `ec2-pricing.json` Linux on-demand, scanned Region | Windows AMI types N/A |
+| `ebs_volumes_export.py` | `ebs-pricing.json`, scanned Region | New `Cost Note` column; GB only, IOPS/throughput not priced |
+| `rds_export.py` instance | Live feed for the scanned Region, bundled fallback | |
+| `rds_export.py` storage (#319) | `rds-storage-pricing.json`, scanned Region | RDS's own rows by engine, volume type and Single-AZ/Multi-AZ; never EBS. Aurora (usage-billed) and Multi-AZ DB clusters are N/A |
+| `s3_export.py` | `s3-pricing.json`, the bucket's own Region | Standard-class estimate on total size; unreadable bucket Region is N/A |
+| `utils.estimate_s3_monthly_cost` | `s3-pricing.json`, `region` argument | No fallback rate; requests and Intelligent-Tiering monitoring are not priced (None) |
+| `utils.calculate_nat_gateway_monthly_cost` | `natgw-pricing.json`, `region` argument | None when the Region has no rows |
+| `efs_export.py` | `efs-pricing.json`, scanned Region | Standard and IA storage; throughput not priced; no default rates |
+| `fsx_export.py` | `fsx-pricing.json`, scanned Region | Keyed by file system type, deployment and storage type. Mapped: Windows (all), Lustre scratch and persistent (SSD/HDD by throughput), OpenZFS (all), ONTAP `MULTI_AZ_1`/`SINGLE_AZ_1`. Other ONTAP deployments are N/A (feed splits them by HA-pair count) |
+| `vpc_data_export.py` NAT | `natgw-pricing.json`, scanned Region | Hourly only; `sa-west-1` has no row |
+| `ec2_dedicated_hosts_export.py` | `dedicated-host-pricing.json`, scanned Region | Per instance family |
+| `elasticache_export.py`, `opensearch_export.py`, `redshift_export.py`, `neptune_export.py`, `documentdb_export.py` | bundled, scanned Region | Neptune previously priced every Region from the first scanned one; fixed |
+| `sagemaker_export.py` | `sagemaker-pricing.json`, scanned Region, per component | Notebook, training and hosting rates are separate |
 
 ## No feed row (published as absent / null)
 
 - **S3 `DEEP_ARCHIVE`**: the `AmazonS3` offer has no `TimedStorage-GDA-ByteHrs`
   row (feed 20261214230727 carries only `TimedStorage-GDA-Staging`, a different
   charge). The old file's `0.00099` was the Intelligent-Tiering *Deep Archive
-  Access* rate. `utils.estimate_s3_monthly_cost` still falls back to `0.023` for a
-  class missing from the file; phase 2 should make that `N/A`.
+  Access* rate. `utils.estimate_s3_monthly_cost` returns no price for it (the
+  `0.023` fallback was removed in phase 2).
 - **NAT gateway in `sa-west-1`**: the `AmazonEC2` offer publishes no NAT Gateway
   rows for that Region (`KNOWN_EMPTY_REGIONS` in `pricing_feed.py`).
 - **SageMaker notebook rate for some types**: e.g. `ml.m5.large` has no Notebook
@@ -182,4 +172,5 @@ The run is all-or-nothing. It fails, and writes nothing, when:
 
 Review the printed diff (counts per Region and the largest movements) before
 committing. Expect a few minutes and about 10 GB of download for `AmazonEC2`; no
-credentials. Phase 2 adds the monthly GitHub Actions job that opens the PR.
+credentials. `.github/workflows/refresh-pricing.yml` runs this monthly (and on demand),
+runs the tests and opens a pull request to `dev`; it never pushes to `dev`.

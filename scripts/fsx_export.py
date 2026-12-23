@@ -22,10 +22,9 @@ Features:
 """
 
 import datetime
-import json
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional
 
 # Add path to import utils module
 try:
@@ -44,6 +43,8 @@ except ImportError:
         print("ERROR: Could not import the utils module. Make sure utils.py is in the StratusScan directory.")
         sys.exit(1)
 
+import pricing_feed  # noqa: E402  (repo root is on sys.path once utils has imported)
+
 # IAM actions this module's AWS calls need (Issue #318). Checked against the code by
 # tests/test_iam_actions_318.py; policies/ is generated from it (tools/build_policies.py).
 REQUIRED_ACTIONS = [
@@ -54,41 +55,117 @@ REQUIRED_ACTIONS = [
 args = utils.parse_script_args("Export Amazon FSx file systems to Excel")
 
 
-def _load_fsx_pricing() -> dict[str, float]:
-    """Load FSx per-GB-month storage rates from pricing JSON."""
-    pricing_file = Path(__file__).parent.parent / 'reference' / 'fsx-pricing.json'
-    defaults = {
-        'WINDOWS_SSD': 0.13, 'WINDOWS_HDD': 0.025,
-        'LUSTRE_SSD': 0.14,  'LUSTRE_HDD': 0.0125,
-        'ONTAP_SSD': 0.12,   'ONTAP_HDD': 0.025,
-        'OPENZFS_SSD': 0.09, 'OPENZFS_HDD': 0.025,
-    }
-    try:
-        with open(pricing_file, encoding='utf-8') as fh:
-            data = json.load(fh)
-        rates = data.get('rates', {})
-        if rates:
-            return {k: float(v) for k, v in rates.items()}
-    except Exception:
-        pass
-    return defaults
+def _load_fsx_pricing(region: str = 'us-east-1') -> tuple[dict[str, float], dict[str, Any]]:
+    """
+    Load the scanned Region's FSx storage rates from the AWS price feed snapshot.
+
+    Returns ``({rate_key: USD/GB-month}, provenance)``. Keys are the feed's own
+    dimensions (``pricing_feed.fsx_rate_key``); only ``region``'s rows are used
+    (#323) and there is no built-in fallback rate.
+    """
+    return utils.bundled_flat_pricing('fsx', region)
+
+
+# API DeploymentType -> the feed's "Deployment option" and usage-type suffix,
+# per file system type. Only combinations whose feed row is unambiguous are
+# listed; every other deployment type is N/A rather than the nearest row. ONTAP
+# SINGLE_AZ_2 / MULTI_AZ_2 are absent on purpose: the feed splits them by
+# HA-pair count, which the file-system description alone does not settle.
+_FSX_WINDOWS_DEPLOYMENTS = {
+    'SINGLE_AZ_1': ('Single-AZ', 'Storage', 'Storage:HDD'),
+    'SINGLE_AZ_2': ('Single-AZ', 'Storage', 'Storage:HDD'),
+    'MULTI_AZ_1': ('Multi-AZ', 'Storage.MultiAZ:SSD', 'Storage.MultiAZ:HDD'),
+}
+_FSX_ONTAP_DEPLOYMENTS = {
+    'MULTI_AZ_1': ('Multi-AZ', 'Storage.MAZ:SSD'),
+    'SINGLE_AZ_1': ('Single-AZ_2N', 'Storage.SAZ_2N:SSD'),
+}
+_FSX_OPENZFS_DEPLOYMENTS = {
+    'SINGLE_AZ_1': ('Single-AZ', 'Storage.SAZ:SSD'),
+    'SINGLE_AZ_2': ('Single-AZ_2', 'Storage.SAZ2:SSD'),
+    'SINGLE_AZ_HA_1': ('Single-AZ_HA', 'Storage.SAZ_HA:SSD'),
+    'SINGLE_AZ_HA_2': ('Single-AZ_HA_2', 'Storage.SAZ_HA2:SSD'),
+    'MULTI_AZ_1': ('Multi-AZ', 'Storage.MAZ:SSD'),
+}
+
+
+def fsx_price_key(
+    file_system_type: str,
+    deployment_type: str,
+    storage_type: str,
+    per_unit_throughput: Any = None,
+) -> tuple[Optional[str], str]:
+    """
+    Map an FSx file system to the feed's storage rate key.
+
+    Returns ``(key, reason)``; ``key`` is None, with ``reason``, when the file
+    system's deployment has no unambiguous feed row. The deployment option is
+    part of the key, so Multi-AZ is the published Multi-AZ row and never the
+    Single-AZ one.
+    """
+    fs_type = str(file_system_type).upper()
+    storage = str(storage_type).upper()
+    deployment = str(deployment_type).upper()
+    if fs_type == 'WINDOWS':
+        entry = _FSX_WINDOWS_DEPLOYMENTS.get(deployment)
+        if entry is None or storage not in ('SSD', 'HDD'):
+            return None, f"no feed storage row for Windows {deployment_type} {storage_type}"
+        option, ssd_usage, hdd_usage = entry
+        usage = ssd_usage if storage == 'SSD' else hdd_usage
+        return pricing_feed.fsx_rate_key('Windows', option, storage, 'N/A', usage), ''
+    if fs_type == 'ONTAP':
+        entry2 = _FSX_ONTAP_DEPLOYMENTS.get(deployment)
+        if entry2 is None or storage != 'SSD':
+            return None, f"no unambiguous feed storage row for ONTAP {deployment_type}"
+        return pricing_feed.fsx_rate_key('ONTAP', entry2[0], 'SSD', 'N/A', entry2[1]), ''
+    if fs_type == 'OPENZFS':
+        entry2 = _FSX_OPENZFS_DEPLOYMENTS.get(deployment)
+        if entry2 is None or storage != 'SSD':
+            return None, f"no feed storage row for OpenZFS {deployment_type} {storage_type}"
+        return pricing_feed.fsx_rate_key('OpenZFS', entry2[0], 'SSD', 'N/A', entry2[1]), ''
+    if fs_type == 'LUSTRE':
+        if deployment.startswith('SCRATCH') and storage == 'SSD':
+            return pricing_feed.fsx_rate_key('Lustre', 'Single-AZ', 'SSD', 'N/A', 'Storage'), ''
+        if deployment.startswith('PERSISTENT') and storage in ('SSD', 'HDD'):
+            if per_unit_throughput in (None, 'N/A', ''):
+                return None, "Lustre per-unit storage throughput unavailable"
+            usage = f"Storage.{storage}.{per_unit_throughput}"
+            return pricing_feed.fsx_rate_key('Lustre', 'Persistent', storage, 'N/A', usage), ''
+        return None, f"no feed storage row for Lustre {deployment_type} {storage_type}"
+    return None, f"no feed storage row for file system type {file_system_type}"
 
 
 def calculate_fsx_monthly_cost(
     file_system_type: str,
+    deployment_type: str,
     storage_type: str,
     storage_capacity_gb: int,
     pricing: dict[str, float],
-) -> float:
-    """Return estimated monthly storage cost for an FSx file system."""
-    key = f"{file_system_type}_{storage_type}"
+    per_unit_throughput: Any = None,
+) -> tuple[Any, str]:
+    """
+    Estimated monthly storage cost for an FSx file system.
+
+    Returns ``(cost, reason)``: a float priced from the Region's own feed row
+    for this type, deployment and storage type, or ``'N/A'`` with the reason.
+    Throughput capacity, IOPS, capacity pools and backups are not priced.
+    """
+    key, reason = fsx_price_key(
+        file_system_type, deployment_type, storage_type, per_unit_throughput
+    )
+    if key is None:
+        return 'N/A', reason
     rate = pricing.get(key)
-    if rate is None or not storage_capacity_gb:
-        return 'N/A'
-    return round(float(storage_capacity_gb) * rate, 2)
+    if rate is None:
+        return 'N/A', f"no feed rate for {file_system_type} {deployment_type} {storage_type} in this Region"
+    if not storage_capacity_gb:
+        return 'N/A', "storage capacity unavailable"
+    return round(float(storage_capacity_gb) * rate, 2), ''
 
 
-def _build_filesystem_row(fs: dict[str, Any], region: str, pricing: dict[str, float]) -> dict[str, Any]:
+def _build_filesystem_row(
+    fs: dict[str, Any], region: str, pricing: dict[str, float], cost_note: str = ''
+) -> dict[str, Any]:
     """
     Build the export row for a single FSx file system.
 
@@ -100,7 +177,8 @@ def _build_filesystem_row(fs: dict[str, Any], region: str, pricing: dict[str, fl
     Args:
         fs: A single FileSystems entry from describe_file_systems.
         region: AWS region name.
-        pricing: FSx per-GB-month storage rates.
+        pricing: The Region's FSx per-GB-month storage rates.
+        cost_note: Source and snapshot-date note for the cost column.
 
     Returns:
         dict: The assembled file system row.
@@ -174,9 +252,13 @@ def _build_filesystem_row(fs: dict[str, Any], region: str, pricing: dict[str, fl
     tag_dict = {tag.get('Key'): tag.get('Value') for tag in tags if 'Key' in tag and 'Value' in tag}
     tags_str = ', '.join([f"{k}={v}" for k, v in tag_dict.items()]) if tag_dict else 'N/A'
 
-    monthly_cost = calculate_fsx_monthly_cost(
-        file_system_type, storage_type, storage_capacity, pricing
+    per_unit = None
+    if file_system_type == 'LUSTRE':
+        per_unit = fs.get('LustreConfiguration', {}).get('PerUnitStorageThroughput')
+    monthly_cost, cost_reason = calculate_fsx_monthly_cost(
+        file_system_type, deployment_type, storage_type, storage_capacity, pricing, per_unit
     )
+    row_cost_note = f"{cost_note}; {cost_reason}" if cost_reason else cost_note
 
     return {
         'Region': region,
@@ -197,7 +279,7 @@ def _build_filesystem_row(fs: dict[str, Any], region: str, pricing: dict[str, fl
         'Tags': tags_str,
         'Resource ARN': resource_arn,
         'Monthly Cost (On-Demand)': monthly_cost,
-        'Cost Note': 'Estimate (us-east-1 storage only; excludes throughput capacity charges)',
+        'Cost Note': row_cost_note,
     }
 
 
@@ -221,7 +303,11 @@ def _scan_fsx_file_systems_region(region: str) -> list[dict[str, Any]]:
         utils.log_error(f"Skipping invalid AWS region: {region}")
         return file_systems_data
 
-    pricing = _load_fsx_pricing()
+    pricing, pricing_provenance = _load_fsx_pricing(region)
+    cost_note = (
+        'Storage only; excludes throughput capacity, IOPS and backups. '
+        f'{utils.pricing_cost_note(pricing_provenance)}'
+    )
 
     fsx_client = utils.get_boto3_client('fsx', region_name=region)
 
@@ -233,7 +319,7 @@ def _scan_fsx_file_systems_region(region: str) -> list[dict[str, Any]]:
 
         for fs in file_systems:
             try:
-                file_systems_data.append(_build_filesystem_row(fs, region, pricing))
+                file_systems_data.append(_build_filesystem_row(fs, region, pricing, cost_note))
             except Exception as e:
                 utils.log_error(
                     f"Skipping malformed FSx file system in {region}: "

@@ -1,0 +1,82 @@
+name: Refresh bundled pricing
+
+# Monthly: regenerate every reference/*-pricing.json from AWS's public Price
+# List Bulk feed, run the tests, and open a pull request to dev (#323).
+# Never pushes to dev: a human reviews the price diff and merges.
+# No AWS credentials are used or needed; the feed is public and unauthenticated.
+
+on:
+  schedule:
+    - cron: "17 5 3 * *"   # 05:17 UTC on the 3rd of each month
+  workflow_dispatch:
+
+# Least privilege: contents (push the refresh branch) and pull-requests (open
+# the PR) for GITHUB_TOKEN. Nothing else.
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: refresh-pricing
+  cancel-in-progress: false
+
+jobs:
+  refresh:
+    name: Refresh and open PR
+    runs-on: ubuntu-latest
+    timeout-minutes: 180   # AmazonEC2 is ~10 GB across 37 Regions
+
+    steps:
+      - name: Checkout dev
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: dev
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install -e ".[dev]"
+
+      - name: Regenerate pricing files
+        # All-or-nothing: the tool writes nothing if any Region fails to fetch,
+        # returns no rows, or lacks a required rate.
+        run: python tools/refresh_pricing.py --write 2>&1 | tee refresh.log
+
+      - name: Run tests
+        run: python -m pytest -q
+
+      - name: Open pull request to dev
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if git diff --quiet -- reference/; then
+            echo "No pricing changes; nothing to open."
+            exit 0
+          fi
+          branch="pricing-refresh/$(date -u +%Y-%m-%d)-${GITHUB_RUN_ID}"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -b "$branch"
+          git add reference/*-pricing.json
+          git commit -m "chore(pricing): monthly refresh of bundled price snapshots"
+          git push origin "$branch"
+          {
+            echo "Automated monthly refresh of \`reference/*-pricing.json\` from the AWS"
+            echo "public Price List Bulk feed (no credentials). Tests passed in the job."
+            echo
+            echo "Review the price movements below before merging. This job never pushes to dev."
+            echo
+            echo '```'
+            tail -n 80 refresh.log
+            echo '```'
+            echo
+            echo "Refs #323"
+          } > pr-body.md
+          gh pr create --base dev --head "$branch" \
+            --title "chore(pricing): monthly refresh of bundled price snapshots" \
+            --body-file pr-body.md

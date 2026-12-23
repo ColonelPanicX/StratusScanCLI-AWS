@@ -362,7 +362,7 @@ class TestRdsRatesAreNeverDerived:
 
     def test_govcloud_missing_rate_is_na_not_commercial(self, monkeypatch):
         monkeypatch.setattr(
-            rds_export.utils, "get_pricing_data", lambda offer: (self._records(), {"source": "bundled-snapshot"})
+            rds_export.utils, "get_pricing_data", lambda offer, region=None: (self._records(), {"source": "bundled-snapshot"})
         )
         pricing, _prov, pricing_region = rds_export.load_rds_pricing_data("us-gov-west-1")
         assert pricing_region == "us-gov-west-1"
@@ -379,7 +379,7 @@ class TestRdsRatesAreNeverDerived:
 
     def test_commercial_reads_the_commercial_block(self, monkeypatch):
         monkeypatch.setattr(
-            rds_export.utils, "get_pricing_data", lambda offer: (self._records(), {"source": "bundled-snapshot"})
+            rds_export.utils, "get_pricing_data", lambda offer, region=None: (self._records(), {"source": "bundled-snapshot"})
         )
         pricing, _prov, pricing_region = rds_export.load_rds_pricing_data("us-east-1")
         assert pricing_region == "us-east-1"
@@ -398,12 +398,14 @@ class TestRdsRatesAreNeverDerived:
         assert row["Cost Note"].startswith("Estimate (us-east-1 pricing; test); ")
         assert "no db.m5.large rate" in row["Cost Note"]
 
+    _STORAGE = {"MySQL|||General Purpose-GP3|Single-AZ|": 0.115}
+
     def test_row_cost_note_is_plain_when_priced(self):
         pricing = {"db.m5.large": {self._key("MySQL", "", "No license required", "Single-AZ"): 124.83}}
         row = rds_export._build_instance_data(
             {"DBInstanceIdentifier": "x", "Engine": "mysql", "DBInstanceClass": "db.m5.large",
              "MultiAZ": False, "AllocatedStorage": 10, "StorageType": "gp3"},
-            REGION, None, pricing, {"gp3": 0.08}, "Estimate (us-east-1 pricing; test)",
+            REGION, None, pricing, self._STORAGE, "Estimate (us-east-1 pricing; test)",
         )
         assert row["Monthly Cost (On-Demand)"] == 124.83
         assert row["Cost Note"] == "Estimate (us-east-1 pricing; test)"
@@ -419,6 +421,7 @@ class TestTotalMonthlyCostNeedsBothParts:
     """The total is a number only when instance and storage costs are both known."""
 
     _KEY = "MySQL||No license required|Single-AZ"
+    _STORAGE = {"MySQL|||General Purpose-GP3|Single-AZ|": 0.115}
     _INSTANCE = {
         "DBInstanceIdentifier": "x", "Engine": "mysql", "DBInstanceClass": "db.m5.large",
         "MultiAZ": False, "AllocatedStorage": 100, "StorageType": "gp3",
@@ -426,9 +429,9 @@ class TestTotalMonthlyCostNeedsBothParts:
 
     def test_instance_rate_missing_total_is_na(self):
         row = rds_export._build_instance_data(
-            self._INSTANCE, REGION, None, {}, {"gp3": 0.08}, "Estimate (test)"
+            self._INSTANCE, REGION, None, {}, self._STORAGE, "Estimate (test)"
         )
-        assert row["Monthly Storage Cost"] == 8.0
+        assert row["Monthly Storage Cost"] == 11.5
         assert row["Total Monthly Cost"] == "N/A"
         assert row["Cost Note"].endswith("total N/A: instance rate unavailable")
 
@@ -439,12 +442,13 @@ class TestTotalMonthlyCostNeedsBothParts:
         )
         assert row["Monthly Cost (On-Demand)"] == 124.83
         assert row["Total Monthly Cost"] == "N/A"
-        assert row["Cost Note"] == "Estimate (test); total N/A: storage rate unavailable"
+        assert row["Cost Note"].startswith("Estimate (test); storage: ")
+        assert row["Cost Note"].endswith("total N/A: storage rate unavailable")
 
     def test_both_known_total_is_sum(self):
         pricing = {"db.m5.large": {self._KEY: 124.83}}
         row = rds_export._build_instance_data(
-            self._INSTANCE, REGION, None, pricing, {"gp3": 0.08}, "Estimate (test)"
+            self._INSTANCE, REGION, None, pricing, self._STORAGE, "Estimate (test)"
         )
-        assert row["Total Monthly Cost"] == 132.83
+        assert row["Total Monthly Cost"] == 136.33
         assert row["Cost Note"] == "Estimate (test)"

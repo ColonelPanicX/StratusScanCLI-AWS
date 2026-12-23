@@ -78,10 +78,10 @@ class TestSilentCollectionFailureRegression:
 
         original = sagemaker_export._build_notebook_row
 
-        def raise_for_bad(notebook, region, sagemaker_client, sm_pricing_data):
+        def raise_for_bad(notebook, region, sagemaker_client, sm_pricing_data, *rest):
             if notebook.get("NotebookInstanceName") == "bad-notebook":
                 raise KeyError("SomeUnexpectedField")
-            return original(notebook, region, sagemaker_client, sm_pricing_data)
+            return original(notebook, region, sagemaker_client, sm_pricing_data, *rest)
 
         monkeypatch.setattr(sagemaker_export, "_build_notebook_row", raise_for_bad)
 

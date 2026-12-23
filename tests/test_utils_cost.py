@@ -77,13 +77,14 @@ class TestEstimateS3MonthlyCost:
         glc = estimate_s3_monthly_cost(1000.0, "GLACIER")
         assert glc["total"] < std["total"]
 
-    def test_request_cost_nonzero_when_provided(self):
+    def test_requests_are_not_priced_from_a_remembered_rate(self):
         result = estimate_s3_monthly_cost(100.0, "STANDARD", requests_per_month=1_000_000)
-        assert result["request_cost"] > 0
+        assert result["request_cost"] is None
 
-    def test_intelligent_tiering_has_monitoring_cost(self):
+    def test_intelligent_tiering_monitoring_fee_is_not_estimated(self):
         result = estimate_s3_monthly_cost(10_000.0, "INTELLIGENT_TIERING")
-        assert result["monitoring_cost"] > 0
+        assert result["monitoring_cost"] is None
+        assert result["total"] == result["storage_cost"]
 
     def test_result_has_required_keys(self):
         result = estimate_s3_monthly_cost(500.0)

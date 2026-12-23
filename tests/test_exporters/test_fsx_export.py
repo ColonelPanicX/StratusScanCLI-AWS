@@ -115,10 +115,10 @@ class TestSilentCollectionFailureRegression:
 
         original = fsx_export._build_filesystem_row
 
-        def raise_for_bad(fs, region, pricing):
+        def raise_for_bad(fs, region, pricing, *rest):
             if fs.get("FileSystemId") == "fs-bad":
                 raise KeyError("SomeUnexpectedField")
-            return original(fs, region, pricing)
+            return original(fs, region, pricing, *rest)
 
         monkeypatch.setattr(fsx_export, "_build_filesystem_row", raise_for_bad)
 

@@ -23,7 +23,6 @@ Features:
 """
 
 import datetime
-import json
 import re
 import sys
 import time
@@ -214,29 +213,29 @@ def format_tags(tags):
 
 def load_pricing_data(region='us-east-1'):
     """
-    Load EC2 pricing rates and their provenance.
+    Load EC2 instance rates for ``region`` and their provenance.
 
     Rates come from AWS's published Price List Bulk feed via
-    ``utils.get_pricing_data`` -- fetched live when the feed is reachable,
-    replayed from a version-keyed cache when it is fresh, and read from the
-    bundled reference/ snapshot otherwise. One code path, so the fallback
-    cannot drift from the live data (Issue #297).
+    ``utils.get_pricing_data`` -- the scanned Region's own feed file when the
+    network is reachable, a version-keyed cache when fresh, and the bundled
+    reference/ snapshot otherwise. One code path, so the fallback cannot drift
+    from the live data (Issues #297, #323).
 
-    The pricing block is selected by partition, never computed from the other:
-    GovCloud rates are pulled from the GovCloud feed.
-
-    Args:
-        region (str): AWS region being scanned, used to detect partition and
-                      select the appropriate pricing block (us-east-1 for
-                      commercial, us-gov-west-1 for GovCloud).
+    Only ``region``'s own rows are used. A Region (or instance type) with no
+    feed row is absent, so its cost reads N/A -- never another Region's or
+    partition's rate.
 
     Returns:
         tuple: ``(pricing_data, provenance)`` where pricing_data is
         ``{instance_type: {'linux': float|None, 'windows': float|None,
-        'memory_gib': float|None}}``.
+        'memory_gib': float|None}}`` and provenance carries ``region`` and
+        ``region_rows`` (instance types priced in this Region).
     """
     pricing_data = {}
-    records, provenance = utils.get_pricing_data('AmazonEC2')
+    records, provenance = utils.get_pricing_data('AmazonEC2', region)
+    provenance = dict(provenance)
+    provenance['region'] = region
+    provenance['region_rows'] = 0
 
     if not records:
         utils.log_warning(
@@ -247,23 +246,20 @@ def load_pricing_data(region='us-east-1'):
         return pricing_data, provenance
 
     try:
-        partition = utils.detect_partition(region)
-        pricing_region = 'us-gov-west-1' if partition == 'aws-us-gov' else 'us-east-1'
-
         for instance_type, data in records.items():
-            regional = (
-                data.get('pricing', {}).get(pricing_region)
-                or {}  # no feed row for this partition -> null, never a us-east-1 stand-in
-            )
+            regional = (data.get('pricing', {}) or {}).get(region)
+            if not regional:
+                continue  # no feed row for this Region -> N/A, never a stand-in
             pricing_data[instance_type] = {
                 'linux': regional.get('linux_on_demand_monthly_usd'),
                 'windows': regional.get('windows_on_demand_monthly_usd'),
                 'memory_gib': data.get('memory_gib'),
             }
+        provenance['region_rows'] = len(pricing_data)
 
         utils.log_info(
             f"Loaded pricing data for {len(pricing_data)} instance types "
-            f"({pricing_region} pricing; {utils.pricing_provenance_note(provenance)})"
+            f"({region} pricing; {utils.pricing_provenance_note(provenance)})"
         )
         return pricing_data, provenance
 
@@ -271,31 +267,17 @@ def load_pricing_data(region='us-east-1'):
         utils.log_warning(f"Error loading pricing data: {e}")
         return pricing_data, provenance
 
-def load_storage_pricing_data():
+def load_storage_pricing_data(region='us-east-1'):
     """
-    Load EBS volume pricing data from the reference JSON file.
+    Load EBS volume rates for ``region`` from the bundled AWS price feed snapshot.
 
     Returns:
-        dict: Dictionary mapping volume types to cost per GB/month
+        tuple: ``({volume_type: USD per GB-month}, provenance)``. Empty rates
+        when the Region has no feed rows; callers then show N/A.
     """
-    storage_pricing = {}
-    try:
-        script_dir = Path(__file__).parent.absolute()
-        pricing_file = script_dir.parent / 'reference' / 'ebs-pricing.json'
-
-        if not pricing_file.exists():
-            utils.log_warning(f"Storage pricing file not found at {pricing_file}")
-            return storage_pricing
-
-        with open(pricing_file, encoding='utf-8') as fh:
-            data = json.load(fh)
-        storage_pricing = {k: float(v) for k, v in data.get('rates', {}).items()}
-        utils.log_info(f"Loaded storage pricing data for {len(storage_pricing)} volume types")
-        return storage_pricing
-
-    except Exception as e:
-        utils.log_warning(f"Error loading storage pricing data: {e}")
-        return storage_pricing
+    rates, provenance = utils.bundled_flat_pricing('ebs', region)
+    utils.log_info(f"Loaded EBS pricing for {len(rates)} volume types ({region})")
+    return rates, provenance
 
 def parse_price(price_str):
     """
@@ -324,7 +306,8 @@ def calculate_monthly_cost(instance_type, platform, state, pricing_data):
 
     Args:
         instance_type (str): EC2 instance type (e.g., 't3.micro')
-        platform (str): Platform type ('windows' or Linux/UNIX)
+        platform (str): The instance's PlatformDetails ('Linux/UNIX' or 'Windows'
+            are priced; anything else, including None, is N/A)
         state (str): Instance state ('running', 'stopped', etc.)
         pricing_data (dict): Pricing data dictionary
 
@@ -338,9 +321,17 @@ def calculate_monthly_cost(instance_type, platform, state, pricing_data):
     if instance_type not in pricing_data:
         return 'N/A'
 
-    # Determine platform for pricing lookup
-    is_windows = platform and platform.lower() == 'windows'
-    price_key = 'windows' if is_windows else 'linux'
+    # Only two platforms have a feed price: plain Linux and plain Windows. A
+    # Red Hat, SUSE, Ubuntu Pro, SQL Server or BYOL instance is a different
+    # billing platform with its own rate, so it is N/A, never priced as Linux
+    # (X-H39). ``platform`` is the instance's PlatformDetails.
+    normalized = (platform or '').strip().lower()
+    if normalized in ('linux/unix', 'linux'):
+        price_key = 'linux'
+    elif normalized == 'windows':
+        price_key = 'windows'
+    else:
+        return 'N/A'
 
     price = pricing_data[instance_type].get(price_key)
 
@@ -546,7 +537,7 @@ def _build_instance_row(instance, region, ec2_client, pricing_data, storage_pric
     # Calculate monthly cost
     monthly_cost = calculate_monthly_cost(
         instance.get('InstanceType', 'N/A'),
-        instance.get('Platform', 'Linux/UNIX'),
+        instance.get('PlatformDetails'),
         instance_state,
         pricing_data
     )
@@ -640,7 +631,7 @@ def get_instance_data(region, instance_filter=None):
 
     # Load pricing data
     pricing_data, pricing_provenance = load_pricing_data(region)
-    storage_pricing = load_storage_pricing_data()
+    storage_pricing, storage_provenance = load_storage_pricing_data(region)
 
     # Prepare filters if needed
     filters = []
@@ -732,11 +723,10 @@ def get_instance_data(region, instance_filter=None):
     # The pricing source belongs in the workbook, not only in a docstring.
     # Issue #296 sat undetected for seven months because a Cost Note said
     # "Estimate (us-east-1 pricing)" whether the rate was retrieved or invented.
-    _partition = utils.detect_partition(region)
-    _pricing_region = 'us-gov-west-1' if _partition == 'aws-us-gov' else 'us-east-1'
     cost_note = (
-        f"Estimate ({_pricing_region} pricing; "
-        f"{utils.pricing_provenance_note(pricing_provenance)})"
+        f"Instance: {utils.pricing_cost_note(pricing_provenance)}. "
+        f"EBS: {utils.pricing_cost_note(storage_provenance)}. "
+        "Only Linux/UNIX and Windows instances are priced; other platforms read N/A."
     )
 
     # Process each instance. One malformed instance must not sink the region,

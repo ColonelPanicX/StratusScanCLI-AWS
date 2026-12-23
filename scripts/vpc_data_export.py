@@ -19,7 +19,6 @@ Phase 4B Update:
 """
 
 import datetime
-import json
 import sys
 from pathlib import Path
 from typing import Optional
@@ -688,19 +687,21 @@ def collect_vpc_subnet_data(regions):
     tagged_failures = [(f"{region} (subnets)", err) for region, err in failed_regions]
     return all_subnet_data, tagged_failures
 
-def _load_natgw_monthly_cost() -> Optional[float]:
-    """Return NAT Gateway base hourly cost × 730 from pricing JSON; None (renders N/A) when unavailable."""
-    pricing_file = Path(__file__).parent.parent / 'reference' / 'natgw-pricing.json'
-    try:
-        with open(pricing_file, encoding='utf-8') as fh:
-            data = json.load(fh)
-        hourly = data.get('rates', {}).get('hourly')
-        return round(float(hourly) * 730, 2) if hourly is not None else None
-    except Exception:
-        return None
+def _load_natgw_monthly_cost(region: str) -> tuple[Optional[float], str]:
+    """
+    NAT gateway base hourly charge x 730 for ``region``, with its source note.
+
+    Returns ``(monthly, note)``. ``monthly`` is None (renders N/A) when the AWS
+    price feed snapshot has no NAT gateway row for the Region (``sa-west-1``
+    publishes none); another Region's rate is never substituted (#323).
+    """
+    rates, provenance = utils.bundled_flat_pricing('natgw', region)
+    note = utils.pricing_cost_note(provenance)
+    hourly = rates.get('hourly')
+    return (round(float(hourly) * 730, 2) if hourly is not None else None), note
 
 
-def _build_natgw_row(nat_gw, region, natgw_monthly_cost):
+def _build_natgw_row(nat_gw, region, natgw_monthly_cost, rate_note=''):
     """
     Build the export row for a single NAT Gateway.
 
@@ -712,6 +713,7 @@ def _build_natgw_row(nat_gw, region, natgw_monthly_cost):
         nat_gw (dict): A single NatGateways entry from describe_nat_gateways.
         region (str): AWS region name.
         natgw_monthly_cost (float): Estimated monthly base cost.
+        rate_note (str): Source and snapshot-date note for the rate.
 
     Returns:
         dict: The assembled NAT Gateway row.
@@ -755,7 +757,11 @@ def _build_natgw_row(nat_gw, region, natgw_monthly_cost):
     # Cost: hourly base charge applies to 'available' gateways only
     if state == 'available':
         monthly_cost = natgw_monthly_cost if natgw_monthly_cost is not None else 'N/A'
-        cost_note = 'Hourly base only; excludes data processing charges'
+        cost_note = (
+            'Hourly base only; excludes data processing charges. '
+            if natgw_monthly_cost is not None
+            else f'No NAT gateway rate for {region} in the price feed snapshot. '
+        ) + rate_note
     else:
         monthly_cost = 0.0
         cost_note = f'Not billed (state: {state})'
@@ -796,7 +802,7 @@ def collect_nat_gateway_data_for_region(region):
         Exception: Any AWS error for the region.
     """
     nat_gateways = []
-    natgw_monthly_cost = _load_natgw_monthly_cost()
+    natgw_monthly_cost, natgw_rate_note = _load_natgw_monthly_cost(region)
 
     # Validate region is AWS
     if not utils.is_aws_region(region):
@@ -822,7 +828,7 @@ def collect_nat_gateway_data_for_region(region):
         utils.log_info(f"    Processing NAT Gateway: {nat_gw_id_for_log}")
 
         try:
-            nat_gateways.append(_build_natgw_row(nat_gw, region, natgw_monthly_cost))
+            nat_gateways.append(_build_natgw_row(nat_gw, region, natgw_monthly_cost, natgw_rate_note))
         except Exception as e:
             skipped += 1
             utils.log_error(f"Skipping NAT Gateway '{nat_gw_id_for_log}' in {region} due to a processing error", e)

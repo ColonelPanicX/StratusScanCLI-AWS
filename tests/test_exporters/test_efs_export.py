@@ -73,10 +73,10 @@ class TestSilentCollectionFailureRegression:
 
         original = efs_export._build_filesystem_row
 
-        def raise_for_bad(fs, region, pricing):
+        def raise_for_bad(fs, region, pricing, *rest):
             if fs.get("CreationToken") == "bad-fs":
                 raise KeyError("SomeUnexpectedField")
-            return original(fs, region, pricing)
+            return original(fs, region, pricing, *rest)
 
         monkeypatch.setattr(efs_export, "_build_filesystem_row", raise_for_bad)
 

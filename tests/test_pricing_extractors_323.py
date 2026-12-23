@@ -192,15 +192,6 @@ class TestFsx:
         block = _run(monkeypatch, "fsx", "AmazonFSx-us-gov-west-1.csv", "us-gov-west-1")["us-gov-west-1"]
         assert block[self.KEY("Windows", "Single-AZ", "SSD", "N/A", "Storage")] == 0.156
 
-    def test_legacy_view_maps_to_single_az_rows_and_omits_the_rest(self, monkeypatch):
-        block = _run(monkeypatch, "fsx", "AmazonFSx-us-east-1.csv", "us-east-1")["us-east-1"]
-        legacy = pf.DATASETS["fsx"].legacy_view(block)
-        assert legacy == {
-            "WINDOWS_SSD": 0.13, "WINDOWS_HDD": 0.013, "LUSTRE_SSD": 0.14,
-            "ONTAP_SSD": 0.125, "OPENZFS_SSD": 0.09,
-        }
-        assert "LUSTRE_HDD" not in legacy and "ONTAP_HDD" not in legacy
-
 
 # =============================================================================
 # Instance-hour offers
@@ -460,7 +451,8 @@ class TestCompleteness:
         assert snap["provenance"]["regions_not_published"] == ["sa-west-1"]
         assert snap["provenance"]["derived_values"] == "none"
         assert snap["snapshot_date"] and snap["source"].startswith("AWS Price List Bulk API")
-        assert snap["rates"]["regional_standard_per_gb_month"] == 0.30  # legacy view = us-east-1
+        assert "rates" not in snap and "legacy_rates_region" not in snap  # phase 2: no compat block
+        assert snap["regions"]["us-east-1"]["regional_standard_per_gb_month"] == 0.30
 
     def test_a_documented_known_empty_region_is_accepted_and_recorded(self, monkeypatch):
         east = _rows(monkeypatch, "AmazonEFS-us-east-1.csv")
@@ -644,8 +636,7 @@ class TestNoUsEast1StandInForGovCloud:
             shared = [k for k in east if k in gov and east[k] is not None and gov[k] is not None]
             assert shared and any(east[k] != gov[k] for k in shared), name
 
-    def test_legacy_compat_block_is_us_east_1(self):
+    def test_snapshot_carries_per_region_rows_not_a_compat_block(self):
         snap = json.loads((REFERENCE / "ebs-pricing.json").read_text(encoding="utf-8"))
-        assert snap["legacy_rates_region"] == "us-east-1"
-        assert snap["rates"] == snap["regions"]["us-east-1"]
-        assert snap["rates"]["gp3"] == 0.08
+        assert "rates" not in snap and "legacy_rates_region" not in snap
+        assert snap["regions"]["us-east-1"]["gp3"] == 0.08

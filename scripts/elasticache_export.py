@@ -22,7 +22,6 @@ Features:
 """
 
 import datetime
-import json
 import sys
 from pathlib import Path
 from typing import Any
@@ -55,34 +54,18 @@ REQUIRED_ACTIONS = [
 args = utils.parse_script_args("Export ElastiCache clusters and replication groups to Excel")
 
 
-def load_elasticache_pricing_data(region: str = 'us-east-1') -> dict[str, Any]:
-    """Load ElastiCache pricing data from the reference JSON file."""
-    pricing_data: dict[str, Any] = {}
+def load_elasticache_pricing_data(region: str = 'us-east-1') -> tuple[dict[str, Any], dict[str, Any]]:
+    """
+    Load the scanned Region's ElastiCache node rates from the AWS price feed snapshot.
+
+    Returns ``({node_type: rate block}, provenance)``. Only ``region``'s own rows
+    are used (#323); a node type or Region with no row is absent (cost N/A).
+    """
     try:
-        script_dir = Path(__file__).parent.absolute()
-        pricing_file = script_dir.parent / 'reference' / 'elasticache-pricing.json'
-        if not pricing_file.exists():
-            utils.log_warning(f"ElastiCache pricing file not found at {pricing_file}")
-            return pricing_data
-        with open(pricing_file, encoding='utf-8') as fh:
-            data = json.load(fh)
-        partition = utils.detect_partition(region)
-        pricing_region = 'us-gov-west-1' if partition == 'aws-us-gov' else 'us-east-1'
-        for node_type, info in data.get('records', {}).items():
-            regional = (
-                info.get('pricing', {}).get(pricing_region)
-                or {}  # no feed row for this partition -> null, never a us-east-1 stand-in
-            )
-            if regional:
-                pricing_data[node_type] = regional
-        utils.log_info(
-            f"Loaded ElastiCache pricing data for {len(pricing_data)} node types "
-            f"({pricing_region} pricing)"
-        )
-        return pricing_data
+        return utils.bundled_record_pricing('elasticache', region)
     except Exception as e:
         utils.log_warning(f"Error loading ElastiCache pricing data: {e}")
-        return pricing_data
+        return {}, {"source": "unavailable", "region": region, "region_rows": 0}
 
 
 def calculate_elasticache_monthly_cost(
@@ -221,13 +204,8 @@ def _scan_replication_groups_region(region: str) -> list[dict[str, Any]]:
 
     print(f"\nProcessing region: {region}")
 
-    pricing_data = load_elasticache_pricing_data(region)
-    partition = utils.detect_partition(region)
-    cost_note = (
-        "Estimate (us-gov-west-1 pricing)"
-        if partition == 'aws-us-gov'
-        else "Estimate (us-east-1 pricing)"
-    )
+    pricing_data, pricing_provenance = load_elasticache_pricing_data(region)
+    cost_note = f"Nodes only. {utils.pricing_cost_note(pricing_provenance)}"
 
     elasticache_client = utils.get_boto3_client('elasticache', region_name=region)
     paginator = elasticache_client.get_paginator('describe_replication_groups')
@@ -385,13 +363,8 @@ def _scan_cache_clusters_region(region: str) -> list[dict[str, Any]]:
 
     print(f"\nProcessing region: {region}")
 
-    pricing_data = load_elasticache_pricing_data(region)
-    partition = utils.detect_partition(region)
-    cost_note = (
-        "Estimate (us-gov-west-1 pricing)"
-        if partition == 'aws-us-gov'
-        else "Estimate (us-east-1 pricing)"
-    )
+    pricing_data, pricing_provenance = load_elasticache_pricing_data(region)
+    cost_note = f"Nodes only. {utils.pricing_cost_note(pricing_provenance)}"
 
     elasticache_client = utils.get_boto3_client('elasticache', region_name=region)
     paginator = elasticache_client.get_paginator('describe_cache_clusters')

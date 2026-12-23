@@ -21,7 +21,6 @@ Phase 4B Update:
 
 import argparse
 import datetime
-import json
 import os
 import sys
 from pathlib import Path
@@ -329,20 +328,25 @@ def convert_to_mb(size_in_bytes):
     except (ValueError, TypeError):
         return 0.0
 
-def _load_s3_standard_rate() -> Optional[float]:
-    """Load S3 Standard storage rate from pricing JSON; None (renders N/A) when unavailable."""
-    pricing_file = Path(__file__).parent.parent / 'reference' / 's3-pricing.json'
-    try:
-        with open(pricing_file, encoding='utf-8') as fh:
-            data = json.load(fh)
-        rate = data.get('rates', {}).get('STANDARD')
-        return float(rate) if rate is not None else None
-    except Exception:
-        return None
+def _load_s3_standard_rate(region: str) -> tuple[Optional[float], str]:
+    """
+    S3 Standard storage rate ($/GB-month) for the bucket's own Region.
+
+    Returns ``(rate, note)``. The rate is None (renders N/A) when the Region is
+    unreadable or the AWS price feed snapshot has no S3 Standard row for it;
+    another Region's or partition's rate is never substituted (#323). ``note``
+    names the source and snapshot date.
+    """
+    if region in (UNREADABLE, None, ''):
+        return None, 'Bucket Region could not be read, so no regional rate applies'
+    rates, provenance = utils.bundled_flat_pricing('s3', region)
+    note = utils.pricing_cost_note(provenance)
+    rate = rates.get('STANDARD')
+    return (float(rate) if rate is not None else None), note
 
 
 def _build_bucket_row(bucket, region, storage_lens_data, standard_rate, account_id,
-                      skip_size=False):
+                      skip_size=False, rate_note=''):
     """
     Build the export row for a single S3 bucket.
 
@@ -356,10 +360,11 @@ def _build_bucket_row(bucket, region, storage_lens_data, standard_rate, account_
         bucket (dict): A single Buckets entry from list_buckets().
         region (str): AWS region the bucket resolved to.
         storage_lens_data (dict): Bucket-name-keyed Storage Lens/CloudWatch metrics.
-        standard_rate (float): S3 Standard storage rate ($/GB/month).
+        standard_rate (float): S3 Standard storage rate ($/GB/month) in the bucket's Region.
         account_id (str): AWS account ID (for owner formatting).
         skip_size (bool): ``--skip-size``: make no size/object-count metric calls
             and report those columns as 'N/A' (#331, X-L03).
+        rate_note (str): Source and snapshot date of ``standard_rate``.
 
     Returns:
         dict: The assembled bucket row.
@@ -411,16 +416,16 @@ def _build_bucket_row(bucket, region, storage_lens_data, standard_rate, account_
     # Estimate monthly storage cost (Standard tier only)
     if standard_rate is None:
         monthly_cost = 'N/A'
-        cost_note = 'S3 Standard rate unavailable'
+        cost_note = f'S3 Standard rate unavailable for {region}. {rate_note}'.strip()
     elif not isinstance(size_mb, (int, float)):
         monthly_cost = 'N/A'
         cost_note = 'Size data unavailable'
     elif size_source != "Not Available" and size_mb > 0:
         monthly_cost = round(size_mb / 1024 * standard_rate, 4)
-        cost_note = 'Standard storage estimate only'
+        cost_note = f'Standard storage estimate only. {rate_note}'.strip()
     elif size_source != "Not Available":
         monthly_cost = 0.0
-        cost_note = 'Standard storage estimate only'
+        cost_note = f'Standard storage estimate only. {rate_note}'.strip()
     else:
         monthly_cost = 'N/A'
         cost_note = 'Size data unavailable'
@@ -471,7 +476,7 @@ def get_s3_buckets_info(use_storage_lens=False, target_region=None, skip_size=Fa
     """
     # Initialize global S3 client to list all buckets
     s3_client = utils.get_boto3_client('s3')
-    standard_rate = _load_s3_standard_rate()
+    region_rates: dict = {}  # bucket Region -> (rate, note), looked up once each
 
     all_buckets_info = []
     failed_buckets = []
@@ -551,9 +556,12 @@ def get_s3_buckets_info(use_storage_lens=False, target_region=None, skip_size=Fa
             region = UNREADABLE
 
         try:
+            if region not in region_rates:
+                region_rates[region] = _load_s3_standard_rate(region)
+            standard_rate, rate_note = region_rates[region]
             bucket_info = _build_bucket_row(
                 bucket, region, storage_lens_data, standard_rate, account_id,
-                skip_size=skip_size,
+                skip_size=skip_size, rate_note=rate_note,
             )
         except Exception as e:
             skipped += 1

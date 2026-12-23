@@ -25,7 +25,6 @@ Collected information includes:
 """
 
 import datetime
-import json
 import sys
 from pathlib import Path
 
@@ -175,25 +174,27 @@ def _build_cluster_row(client, cluster_name, region):
 
     return cluster_info
 
-def _load_ec2_pricing_for_eks(region: str) -> dict:
-    """Load EC2 Linux on-demand monthly prices for EKS node cost estimation."""
-    pricing_file = Path(__file__).parent.parent / 'reference' / 'ec2-pricing.json'
+def _load_ec2_pricing_for_eks(region: str) -> tuple[dict, dict]:
+    """
+    Load the scanned Region's EC2 Linux on-demand monthly prices for node costs.
+
+    Returns ``({instance_type: USD/month}, provenance)`` from the bundled AWS
+    price feed snapshot. Only ``region``'s own rows are used (#323); a Region
+    with no rows gives an empty map and the cost reads N/A.
+    """
     try:
-        with open(pricing_file, encoding='utf-8') as fh:
-            data = json.load(fh)
-        records = data.get('records', {})
-        partition = utils.detect_partition(region)
-        price_region = 'us-gov-west-1' if partition == 'aws-us-gov' else 'us-east-1'
-        pricing = {}
-        for instance_type, info in records.items():
-            region_pricing = (info.get('pricing') or {}).get(price_region)
-            if region_pricing:
-                monthly = region_pricing.get('linux_on_demand_monthly_usd')
-                if monthly is not None:
-                    pricing[instance_type] = float(monthly)
-        return pricing
-    except Exception:
-        return {}
+        blocks, provenance = utils.bundled_record_pricing('ec2', region)
+    except Exception as exc:  # noqa: BLE001 - pricing must never sink an export
+        utils.log_warning(f"Error loading EC2 pricing for EKS: {exc}")
+        return {}, {"source": "unavailable", "region": region, "region_rows": 0}
+    pricing = {}
+    for instance_type, block in blocks.items():
+        monthly = block.get('linux_on_demand_monthly_usd')
+        if monthly is not None:
+            pricing[instance_type] = float(monthly)
+    provenance = dict(provenance)
+    provenance['region_rows'] = len(pricing)
+    return pricing, provenance
 
 
 @utils.aws_error_handler("Collecting node groups", default_return=[])
@@ -210,7 +211,8 @@ def collect_node_groups(client, cluster_name, region):
         list: List of dictionaries containing node group details
     """
     node_groups_data = []
-    ec2_pricing = _load_ec2_pricing_for_eks(region)
+    ec2_pricing, pricing_provenance = _load_ec2_pricing_for_eks(region)
+    pricing_note = utils.pricing_cost_note(pricing_provenance)
 
     # List all node groups for the cluster
     paginator = client.get_paginator('list_nodegroups')
@@ -275,14 +277,17 @@ def collect_node_groups(client, cluster_name, region):
             if capacity_type == 'SPOT':
                 monthly_cost = 'N/A'
                 cost_note = 'SPOT capacity; cost varies'
+            elif str(nodegroup.get('amiType', '')).startswith('WINDOWS'):
+                monthly_cost = 'N/A'
+                cost_note = 'Windows nodes are not priced (only Linux on-demand rates are used)'
             elif len(instance_types) == 1 and desired_size:
                 unit_price = ec2_pricing.get(instance_types[0])
                 if unit_price is not None:
                     monthly_cost = round(unit_price * int(desired_size), 2)
-                    cost_note = 'Estimate (Linux on-demand × desired node count)'
+                    cost_note = f'Linux on-demand x desired node count. {pricing_note}'
                 else:
                     monthly_cost = 'N/A'
-                    cost_note = 'Instance type not in pricing data'
+                    cost_note = f'No price for this instance type in {region}. {pricing_note}'
             elif len(instance_types) > 1:
                 monthly_cost = 'N/A'
                 cost_note = 'Mixed instance types; cannot estimate'

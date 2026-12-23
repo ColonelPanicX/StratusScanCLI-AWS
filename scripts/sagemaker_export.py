@@ -13,7 +13,6 @@ Exports comprehensive Amazon SageMaker machine learning information including:
 Output: Multi-worksheet Excel file with SageMaker resources
 """
 
-import json
 import sys
 from pathlib import Path
 from typing import Any
@@ -46,37 +45,42 @@ args = utils.parse_script_args("Export Amazon SageMaker resources to Excel")
 
 
 
-def _load_sagemaker_pricing_data(region: str) -> dict[str, dict[str, float]]:
-    """Load SageMaker on-demand pricing for ml.* instance types.
+def _load_sagemaker_pricing_data(
+    region: str, component: str
+) -> tuple[dict[str, dict[str, float]], str]:
+    """Load SageMaker on-demand pricing for ml.* instance types, for one component.
 
-    Returns dict: {instance_type: {'hourly': float, 'monthly': float}}
+    ``component`` is the feed's usage component: ``notebook`` for notebook
+    instances, ``training`` for training jobs, ``hosting`` for endpoints. Each
+    has its own published rate, so one component's price is never applied to
+    another (#323). Only ``region``'s own AWS price feed rows are used.
+
+    Returns ``({instance_type: {'hourly': float, 'monthly': float}}, rate_note)``.
     Training cost = (billable_seconds / 3600) x instances x hourly.
     Notebooks/endpoints use monthly for 730 hr/mo estimates.
     """
-    pricing_file = Path(__file__).parent.parent / 'reference' / 'sagemaker-pricing.json'
     try:
-        with open(pricing_file, encoding='utf-8') as fh:
-            data = json.load(fh)
-        records = data.get('records', {})
-        partition = utils.detect_partition(region)
-        price_region = 'us-gov-west-1' if partition == 'aws-us-gov' else 'us-east-1'
-        pricing = {}
-        for instance_type, info in records.items():
-            region_pricing = (info.get('pricing') or {}).get(price_region)
-            if region_pricing:
-                hourly = region_pricing.get('on_demand_hourly_usd')
-                monthly = region_pricing.get('on_demand_monthly_usd')
-                if hourly is not None:
-                    pricing[instance_type] = {
-                        'hourly': float(hourly),
-                        'monthly': float(monthly) if monthly is not None else round(float(hourly) * 730, 2),
-                    }
-        return pricing
-    except Exception:
-        return {}
+        blocks, provenance = utils.bundled_record_pricing('sagemaker', region)
+    except Exception as e:
+        utils.log_warning(f"Error loading SageMaker pricing data: {e}")
+        return {}, 'Pricing source unavailable'
+    pricing = {}
+    for instance_type, block in blocks.items():
+        hourly = block.get(f'{component}_on_demand_hourly_usd')
+        monthly = block.get(f'{component}_on_demand_monthly_usd')
+        if hourly is not None:
+            pricing[instance_type] = {
+                'hourly': float(hourly),
+                'monthly': float(monthly) if monthly is not None else round(float(hourly) * 730, 2),
+            }
+    provenance = dict(provenance)
+    provenance['region_rows'] = len(pricing)
+    return pricing, f"{component.capitalize()} rates. {utils.pricing_cost_note(provenance)}"
 
 
-def _build_notebook_row(notebook: dict, region: str, sagemaker_client, sm_pricing_data: dict) -> dict[str, Any]:
+def _build_notebook_row(
+    notebook: dict, region: str, sagemaker_client, sm_pricing_data: dict, rate_note: str = ''
+) -> dict[str, Any]:
     """
     Build the export row for a single SageMaker notebook instance.
 
@@ -145,7 +149,7 @@ def _build_notebook_row(notebook: dict, region: str, sagemaker_client, sm_pricin
         cost_note = f'Status={status}; cost not estimated'
     else:
         monthly_cost = 'N/A'
-        cost_note = 'Instance type not in pricing data'
+        cost_note = f'No notebook rate for this instance type in {region}'
 
     return {
         'Region': region,
@@ -167,7 +171,7 @@ def _build_notebook_row(notebook: dict, region: str, sagemaker_client, sm_pricin
         'URL': url,
         'Failure Reason': failure_reason,
         'Monthly Cost (On-Demand)': monthly_cost,
-        'Cost Note': cost_note,
+        'Cost Note': f'{cost_note}. {rate_note}'.strip() if rate_note else cost_note,
     }
 
 
@@ -191,7 +195,7 @@ def _scan_notebook_instances_region(region: str) -> list[dict[str, Any]]:
 
     regional_notebooks = []
     sagemaker_client = utils.get_boto3_client('sagemaker', region_name=region)
-    sm_pricing_data = _load_sagemaker_pricing_data(region)
+    sm_pricing_data, rate_note = _load_sagemaker_pricing_data(region, 'notebook')
 
     paginator = sagemaker_client.get_paginator('list_notebook_instances')
     for page in paginator.paginate():
@@ -201,7 +205,7 @@ def _scan_notebook_instances_region(region: str) -> list[dict[str, Any]]:
             notebook_name = notebook.get('NotebookInstanceName', '<unknown>')
             try:
                 regional_notebooks.append(
-                    _build_notebook_row(notebook, region, sagemaker_client, sm_pricing_data)
+                    _build_notebook_row(notebook, region, sagemaker_client, sm_pricing_data, rate_note)
                 )
             except Exception as e:
                 utils.log_warning(f"Could not get details for notebook {notebook_name} in {region}: {str(e)}")
@@ -235,7 +239,9 @@ def collect_notebook_instances(regions: list[str]) -> tuple[list[dict[str, Any]]
     return all_notebooks, failed_regions
 
 
-def _build_training_job_row(job: dict, region: str, sagemaker_client, sm_pricing_data: dict) -> dict[str, Any]:
+def _build_training_job_row(
+    job: dict, region: str, sagemaker_client, sm_pricing_data: dict, rate_note: str = ''
+) -> dict[str, Any]:
     """Build the export row for a single SageMaker training job."""
     job_name = job.get('TrainingJobName', 'N/A')
 
@@ -308,7 +314,7 @@ def _build_training_job_row(job: dict, region: str, sagemaker_client, sm_pricing
         cost_note = 'Actual: (billable_sec / 3600) x instances x on-demand rate'
     elif status == 'Completed' and not tj_pricing:
         actual_cost = 'N/A'
-        cost_note = 'Instance type not in pricing data'
+        cost_note = f'No training rate for this instance type in {region}'
     else:
         actual_cost = 'N/A'
         cost_note = f'Status={status}; actual cost unavailable'
@@ -332,7 +338,7 @@ def _build_training_job_row(job: dict, region: str, sagemaker_client, sm_pricing
         'Model Artifacts': s3_model_artifacts,
         'Failure Reason': failure_reason,
         'Job Cost (On-Demand)': actual_cost,
-        'Cost Note': cost_note,
+        'Cost Note': f'{cost_note}. {rate_note}'.strip() if rate_note else cost_note,
     }
 
 
@@ -347,7 +353,7 @@ def _scan_training_jobs_region(region: str) -> list[dict[str, Any]]:
 
     regional_jobs = []
     sagemaker_client = utils.get_boto3_client('sagemaker', region_name=region)
-    sm_pricing_data = _load_sagemaker_pricing_data(region)
+    sm_pricing_data, rate_note = _load_sagemaker_pricing_data(region, 'training')
 
     paginator = sagemaker_client.get_paginator('list_training_jobs')
     job_count = 0
@@ -362,7 +368,7 @@ def _scan_training_jobs_region(region: str) -> list[dict[str, Any]]:
             job_name = job.get('TrainingJobName', '<unknown>')
             try:
                 regional_jobs.append(
-                    _build_training_job_row(job, region, sagemaker_client, sm_pricing_data)
+                    _build_training_job_row(job, region, sagemaker_client, sm_pricing_data, rate_note)
                 )
             except Exception as e:
                 utils.log_warning(f"Could not get details for training job {job_name}: {str(e)}")
@@ -477,7 +483,9 @@ def collect_models(regions: list[str]) -> tuple[list[dict[str, Any]], list]:
     return all_models, failed_regions
 
 
-def _build_endpoint_row(endpoint: dict, region: str, sagemaker_client, sm_pricing_data: dict) -> dict[str, Any]:
+def _build_endpoint_row(
+    endpoint: dict, region: str, sagemaker_client, sm_pricing_data: dict, rate_note: str = ''
+) -> dict[str, Any]:
     """Build the export row for a single SageMaker endpoint."""
     endpoint_name = endpoint.get('EndpointName', 'N/A')
 
@@ -525,7 +533,7 @@ def _build_endpoint_row(endpoint: dict, region: str, sagemaker_client, sm_pricin
         cost_note = 'Estimate: first variant × instance count × 730 hr/mo; multi-variant may be higher'
     elif status == 'InService' and not ep_pricing:
         monthly_cost = 'N/A'
-        cost_note = 'Instance type not in pricing data'
+        cost_note = f'No hosting rate for this instance type in {region}'
     else:
         monthly_cost = 'N/A'
         cost_note = f'Status={status}; cost not estimated'
@@ -545,7 +553,7 @@ def _build_endpoint_row(endpoint: dict, region: str, sagemaker_client, sm_pricin
         'Data Capture Enabled': data_capture_enabled,
         'Failure Reason': failure_reason,
         'Monthly Cost (On-Demand)': monthly_cost,
-        'Cost Note': cost_note,
+        'Cost Note': f'{cost_note}. {rate_note}'.strip() if rate_note else cost_note,
     }
 
 
@@ -560,7 +568,7 @@ def _scan_endpoints_region(region: str) -> list[dict[str, Any]]:
 
     regional_endpoints = []
     sagemaker_client = utils.get_boto3_client('sagemaker', region_name=region)
-    sm_pricing_data = _load_sagemaker_pricing_data(region)
+    sm_pricing_data, rate_note = _load_sagemaker_pricing_data(region, 'hosting')
 
     paginator = sagemaker_client.get_paginator('list_endpoints')
     for page in paginator.paginate():
@@ -570,7 +578,7 @@ def _scan_endpoints_region(region: str) -> list[dict[str, Any]]:
             endpoint_name = endpoint.get('EndpointName', '<unknown>')
             try:
                 regional_endpoints.append(
-                    _build_endpoint_row(endpoint, region, sagemaker_client, sm_pricing_data)
+                    _build_endpoint_row(endpoint, region, sagemaker_client, sm_pricing_data, rate_note)
                 )
             except Exception as e:
                 utils.log_warning(f"Could not get details for endpoint {endpoint_name}: {str(e)}")
