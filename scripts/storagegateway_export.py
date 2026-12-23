@@ -127,33 +127,40 @@ def describe_stored_volumes(volume_arns: list[str], region: str) -> list[dict[st
 
 
 @utils.aws_error_handler("Listing tapes", default_return=[])
-def list_tapes(region: str) -> list[str]:
-    """List all tape ARNs in a region."""
+def list_tapes(region: str) -> list[dict[str, Any]]:
+    """List tape summaries (TapeInfos) in a region; each carries its GatewayARN."""
     sgw = utils.get_boto3_client('storagegateway', region_name=region)
-    tape_arns = []
+    tape_infos: list[dict[str, Any]] = []
 
     paginator = sgw.get_paginator('list_tapes')
     for page in paginator.paginate():
-        tape_arns.extend([tape['TapeARN'] for tape in page.get('TapeInfos', [])])
+        tape_infos.extend(page.get('TapeInfos', []))
 
-    return tape_arns
+    return tape_infos
 
 
 @utils.aws_error_handler("Describing tapes", default_return=[])
-def describe_tapes(tape_arns: list[str], region: str) -> list[dict[str, Any]]:
-    """Get detailed information about tapes (batch operation)."""
+def describe_tapes(
+    gateway_arn: str, tape_arns: list[str], region: str
+) -> list[dict[str, Any]]:
+    """Get detailed information about tapes of one gateway.
+
+    DescribeTapes requires GatewayARN (it was omitted before, so every call was
+    rejected and tapes never loaded; #325, C-H10).
+    """
     if not tape_arns:
         return []
 
     sgw = utils.get_boto3_client('storagegateway', region_name=region)
-    all_tapes = []
+    all_tapes: list[dict[str, Any]] = []
 
-    # Process in batches of 100 (API limit)
+    # Batches of 100 (API default page size)
     batch_size = 100
     for i in range(0, len(tape_arns), batch_size):
         batch = tape_arns[i:i + batch_size]
-        response = sgw.describe_tapes(TapeARNs=batch)
-        all_tapes.extend(response.get('Tapes', []))
+        paginator = sgw.get_paginator('describe_tapes')
+        for page in paginator.paginate(GatewayARN=gateway_arn, TapeARNs=batch):
+            all_tapes.extend(page.get('Tapes', []))
 
     return all_tapes
 
@@ -452,41 +459,84 @@ def collect_all_volumes(regions: list[str], gateway_arns_by_region: dict[str, li
     return all_volumes
 
 
+def _tape_row(region: str, tape: dict[str, Any], detail_readable: bool) -> dict[str, Any]:
+    """One tape row. When DescribeTapes could not return the tape, the
+    detail-only columns say so instead of showing defaults."""
+    unreadable = 'Unreadable'
+
+    def detail(key: str, default: Any = 'N/A') -> Any:
+        return tape.get(key, default) if detail_readable else unreadable
+
+    size = tape.get('TapeSizeInBytes')
+    used = detail('TapeUsedInBytes', None)
+    progress = detail('Progress', None)
+    return {
+        'Region': region,
+        'TapeARN': tape.get('TapeARN', 'N/A'),
+        'TapeBarcode': detail('TapeBarcode'),
+        'TapeStatus': tape.get('TapeStatus', 'N/A'),
+        'GatewayARN': tape.get('GatewayARN', 'N/A'),
+        'TapeSizeInBytes': size if size is not None else 'N/A',
+        'TapeSizeGB': bytes_to_gb(size) if size is not None else 'N/A',
+        'TapeUsedInBytes': used if used is not None else (unreadable if not detail_readable else 'N/A'),
+        'TapeUsedGB': (
+            unreadable if not detail_readable
+            else (bytes_to_gb(used) if used is not None else 'N/A')
+        ),
+        'Progress': (
+            unreadable if not detail_readable
+            else (f"{progress:.1f}%" if progress else 'N/A')
+        ),
+        'PoolId': tape.get('PoolId', 'N/A'),
+        'PoolEntryDate': tape.get('PoolEntryDate', 'N/A'),
+        'RetentionStartDate': tape.get('RetentionStartDate', 'N/A'),
+        'Worm': detail('Worm', 'N/A'),
+        'TapeCreatedDate': detail('TapeCreatedDate'),
+    }
+
+
 def collect_all_tapes(regions: list[str]) -> list[dict[str, Any]]:
-    """Collect all tapes across specified regions."""
-    all_tapes = []
+    """Collect all tapes across specified regions.
+
+    ListTapes names every tape and its gateway; DescribeTapes is then called per
+    gateway. A tape whose detail could not be read stays as a row built from the
+    ListTapes summary, with the detail columns marked Unreadable.
+    """
+    all_tapes: list[dict[str, Any]] = []
 
     for region in regions:
         utils.log_info(f"Scanning tapes in {region}...")
 
-        tape_arns = list_tapes(region)
+        tape_infos = list_tapes(region)
 
-        if not tape_arns:
+        if not tape_infos:
             utils.log_info(f"  No tapes found in {region}")
             continue
 
-        utils.log_info(f"  Found {len(tape_arns)} tape(s) in {region}")
+        utils.log_info(f"  Found {len(tape_infos)} tape(s) in {region}")
 
-        tapes = describe_tapes(tape_arns, region)
+        by_gateway: dict[str, dict[str, dict[str, Any]]] = {}
+        for info in tape_infos:
+            gw = info.get('GatewayARN') or ''
+            by_gateway.setdefault(gw, {})[info['TapeARN']] = info
 
-        for tape in tapes:
-            tape_data = {
-                'Region': region,
-                'TapeARN': tape.get('TapeARN', 'N/A'),
-                'TapeBarcode': tape.get('TapeBarcode', 'N/A'),
-                'TapeStatus': tape.get('TapeStatus', 'N/A'),
-                'TapeSizeInBytes': tape.get('TapeSizeInBytes', 0),
-                'TapeSizeGB': bytes_to_gb(tape.get('TapeSizeInBytes', 0)),
-                'TapeUsedInBytes': tape.get('TapeUsedInBytes', 0),
-                'TapeUsedGB': bytes_to_gb(tape.get('TapeUsedInBytes', 0)),
-                'Progress': f"{tape.get('Progress', 0):.1f}%" if tape.get('Progress') else 'N/A',
-                'PoolId': tape.get('PoolId', 'N/A'),
-                'PoolEntryDate': tape.get('PoolEntryDate', 'N/A'),
-                'RetentionStartDate': tape.get('RetentionStartDate', 'N/A'),
-                'Worm': tape.get('Worm', False),
-                'TapeCreatedDate': tape.get('TapeCreatedDate', 'N/A')
-            }
-            all_tapes.append(tape_data)
+        for gateway_arn, infos in by_gateway.items():
+            described: dict[str, dict[str, Any]] = {}
+            if gateway_arn:
+                for tape in describe_tapes(gateway_arn, list(infos), region):
+                    described[tape.get('TapeARN', '')] = tape
+            else:
+                utils.record_collection_failure(
+                    f"storagegateway:DescribeTapes ({region})",
+                    "ListTapes returned tapes with no GatewayARN; DescribeTapes needs one",
+                )
+            for tape_arn, info in infos.items():
+                if tape_arn in described:
+                    merged = dict(info)
+                    merged.update(described[tape_arn])
+                    all_tapes.append(_tape_row(region, merged, True))
+                else:
+                    all_tapes.append(_tape_row(region, info, False))
 
     return all_tapes
 

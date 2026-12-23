@@ -117,6 +117,19 @@ def collect_affected_entities(region: str, event_arn: str) -> list[dict[str, Any
     return entities
 
 
+def _organization_time_filter(time_filter: dict[str, Any]) -> dict[str, Any]:
+    """Translate the account-level filter to the organization-level shape.
+
+    EventFilter takes ``startTimes`` (a list of ranges); OrganizationEventFilter
+    takes ``startTime`` (a single range). Passing the list form is rejected by
+    the API, which made every organizational lookup fail (#325, C-H10).
+    """
+    ranges = time_filter.get('startTimes') or []
+    if not ranges:
+        return {}
+    return {'startTime': ranges[0]}
+
+
 @utils.aws_error_handler("Collecting organizational events", default_return=[])
 def collect_organizational_events(region: str, time_filter: dict[str, Any]) -> list[dict[str, Any]]:
     """Collect organizational health events (requires AWS Organizations)."""
@@ -125,7 +138,7 @@ def collect_organizational_events(region: str, time_filter: dict[str, Any]) -> l
 
     try:
         paginator = health.get_paginator('describe_events_for_organization')
-        for page in paginator.paginate(filter=time_filter):
+        for page in paginator.paginate(filter=_organization_time_filter(time_filter)):
             for event in page.get('events', []):
                 org_events.append({
                     'Region': event.get('region', 'global'),
@@ -141,7 +154,7 @@ def collect_organizational_events(region: str, time_filter: dict[str, Any]) -> l
                 })
     except Exception as e:
         # Organizations integration might not be enabled
-        utils.log_info(f"Organizational events not available: {str(e)}")
+        utils.log_info(f"Organizational events could not be collected: {str(e)}")
         pass
 
     return org_events

@@ -22,6 +22,8 @@ import sys
 from pathlib import Path
 from typing import Any, Optional
 
+from botocore.exceptions import ClientError
+
 # Add path to import utils module
 try:
     import utils
@@ -58,22 +60,40 @@ def _build_access_point_row(ap: dict, region: str, account_id: str, s3control) -
     # Get detailed configuration for this access point
     details = s3control.get_access_point(AccountId=account_id, Name=ap_name)
 
-    # Get block public access settings
-    try:
-        public_access_block = s3control.get_public_access_block(AccountId=account_id)
-        block_settings = public_access_block.get('PublicAccessBlockConfiguration', {})
-    except Exception:
-        # If GetPublicAccessBlock fails, use defaults
-        block_settings = {}
+    unreadable = 'Unreadable'
 
-    # Get access point policy status
+    # Block-public-access settings belong to the access point itself and come
+    # back in GetAccessPoint. The account-level GetPublicAccessBlock is a
+    # different control, and defaulting a failed read to True reported every
+    # access point as protected (#325, X-H01).
+    block_settings = details.get('PublicAccessBlockConfiguration')
+
+    def block_flag(name: str) -> Any:
+        if not isinstance(block_settings, dict) or name not in block_settings:
+            return unreadable
+        return block_settings[name]
+
+    # HasCustomPolicy: does a policy exist (GetAccessPointPolicy). The earlier
+    # code read PolicyStatus.IsPublic, which says whether the policy is public.
+    try:
+        s3control.get_access_point_policy(AccountId=account_id, Name=ap_name)
+        has_policy = 'Yes'
+    except ClientError as e:
+        code = e.response.get('Error', {}).get('Code', '')
+        has_policy = 'No' if code == 'NoSuchAccessPointPolicy' else unreadable
+    except Exception:
+        has_policy = unreadable
+
     try:
         policy_status = s3control.get_access_point_policy_status(
             AccountId=account_id, Name=ap_name
         )
-        has_policy = policy_status.get('PolicyStatus', {}).get('IsPublic', False)
+        is_public = 'Yes' if policy_status.get('PolicyStatus', {}).get('IsPublic') else 'No'
+    except ClientError as e:
+        code = e.response.get('Error', {}).get('Code', '')
+        is_public = 'No' if code == 'NoSuchAccessPointPolicy' else unreadable
     except Exception:
-        has_policy = False
+        is_public = unreadable
 
     # Extract VPC configuration
     vpc_config = ap.get('VpcConfiguration', {}) or {}
@@ -88,11 +108,12 @@ def _build_access_point_row(ap: dict, region: str, account_id: str, s3control) -
         'VpcId': vpc_id,
         'Region': region,
         'CreationDate': details.get('CreationDate', 'N/A'),
-        'HasCustomPolicy': 'Yes' if has_policy else 'No',
-        'BlockPublicAcls': block_settings.get('BlockPublicAcls', True),
-        'IgnorePublicAcls': block_settings.get('IgnorePublicAcls', True),
-        'BlockPublicPolicy': block_settings.get('BlockPublicPolicy', True),
-        'RestrictPublicBuckets': block_settings.get('RestrictPublicBuckets', True),
+        'HasCustomPolicy': has_policy,
+        'PolicyIsPublic': is_public,
+        'BlockPublicAcls': block_flag('BlockPublicAcls'),
+        'IgnorePublicAcls': block_flag('IgnorePublicAcls'),
+        'BlockPublicPolicy': block_flag('BlockPublicPolicy'),
+        'RestrictPublicBuckets': block_flag('RestrictPublicBuckets'),
         'BucketAccountId': ap.get('BucketAccountId', account_id)
     }
 
@@ -216,21 +237,32 @@ def _build_mrap_row(mrap: dict, account_id: str, s3control) -> dict[str, Any]:
     buckets_list = [r.get('Bucket', 'N/A') for r in regions_info]
 
     # Extract public access block settings
-    public_access_block = mrap_details.get('PublicAccessBlock', {})
+    public_access_block = mrap_details.get('PublicAccessBlock')
+
+    def block_flag(name: str) -> Any:
+        if not isinstance(public_access_block, dict) or name not in public_access_block:
+            return 'Unreadable'
+        return public_access_block[name]
+
+    alias = mrap_details.get('Alias') or mrap.get('Alias')
+    # Format: arn:aws:s3::{account-id}:accesspoint/{alias}
+    # (docs.aws.amazon.com/AmazonS3/latest/userguide/MultiRegionAccessPointRequests.html).
+    # The old code put the bare alias in this column.
+    mrap_arn = f"arn:aws:s3::{account_id}:accesspoint/{alias}" if alias else 'N/A'
 
     return {
         'MRAPName': mrap_name,
-        'MRAPARN': mrap.get('Alias', 'N/A'),  # Alias is the ARN-style identifier
+        'MRAPARN': mrap_arn,
         'Alias': mrap_details.get('Alias', 'N/A'),
         'Status': mrap_details.get('Status', 'N/A'),
         'CreationDate': mrap.get('CreatedAt', 'N/A'),
         'Regions': ', '.join(regions_list),
         'RegionCount': len(regions_list),
         'Buckets': ', '.join(buckets_list),
-        'BlockPublicAcls': public_access_block.get('BlockPublicAcls', True),
-        'IgnorePublicAcls': public_access_block.get('IgnorePublicAcls', True),
-        'BlockPublicPolicy': public_access_block.get('BlockPublicPolicy', True),
-        'RestrictPublicBuckets': public_access_block.get('RestrictPublicBuckets', True)
+        'BlockPublicAcls': block_flag('BlockPublicAcls'),
+        'IgnorePublicAcls': block_flag('IgnorePublicAcls'),
+        'BlockPublicPolicy': block_flag('BlockPublicPolicy'),
+        'RestrictPublicBuckets': block_flag('RestrictPublicBuckets')
     }
 
 

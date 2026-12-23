@@ -312,7 +312,7 @@ def _build_account_row(org_client, account, processed, total_accounts):
         'Account ID': account_id or 'N/A',
         'Account Name': account_name,
         'Email': account.get('Email', 'N/A'),
-        'Status': account.get('Status', 'N/A'),
+        'Status': utils.organization_account_state(account) or 'N/A',
         'Join Method': account.get('JoinedMethod', 'N/A'),
         'Joined Date': convert_datetime_to_string(account.get('JoinedTimestamp')),
         'Parent ID': parent_info['parent_id'],

@@ -291,6 +291,7 @@ def collect_event_selectors_from_region(region: str) -> list[dict[str, Any]]:
                     'Region': region,
                     'Trail Name': trail_name,
                     'Trail ARN': trail_arn,
+                    'Selector Type': 'Basic',
                     'Selector Index': i,
                     'Read/Write Type': read_write_type,
                     'Include Management Events': include_management_events,
@@ -298,8 +299,37 @@ def collect_event_selectors_from_region(region: str) -> list[dict[str, Any]]:
                     'Exclude Sources': exclude_sources_str
                 })
 
+            # A trail uses EventSelectors or AdvancedEventSelectors, never both.
+            # Trails configured with advanced selectors (all newer data-event
+            # setups) were previously omitted (#325, X-H20). Field selectors are
+            # kept with their operators.
+            for i, adv in enumerate(selectors_response.get('AdvancedEventSelectors', [])):
+                field_parts = []
+                for fs in adv.get('FieldSelectors', []):
+                    for op in ('Equals', 'NotEquals', 'StartsWith', 'NotStartsWith',
+                               'EndsWith', 'NotEndsWith'):
+                        if fs.get(op):
+                            field_parts.append(f"{fs.get('Field', '')} {op} {','.join(fs[op])}")
+                selectors_data.append({
+                    'Region': region,
+                    'Trail Name': trail_name,
+                    'Trail ARN': trail_arn,
+                    'Selector Type': 'Advanced',
+                    'Selector Index': i,
+                    'Selector Name': adv.get('Name', 'N/A'),
+                    'Field Selectors': '; '.join(field_parts) if field_parts else 'None',
+                })
+
         except Exception as e:
             utils.log_warning(f"Could not get event selectors for trail {trail_name}: {e}")
+            # Keep the trail visible with an unreadable marker instead of dropping it.
+            selectors_data.append({
+                'Region': region,
+                'Trail Name': trail_name,
+                'Trail ARN': trail_arn,
+                'Selector Type': 'Unreadable',
+                'Selector Index': 0,
+            })
 
     utils.log_info(f"Found {len(selectors_data)} event selectors in {region}")
     return selectors_data
@@ -333,7 +363,7 @@ def collect_event_selectors(regions: list[str]) -> list[dict[str, Any]]:
         for selector in selectors_in_region:
             trail_arn = selector.get('Trail ARN', '')
             selector_idx = selector.get('Selector Index', 0)
-            combo_key = f"{trail_arn}:{selector_idx}"
+            combo_key = f"{trail_arn}:{selector.get('Selector Type', '')}:{selector_idx}"
 
             if combo_key not in seen_combinations:
                 seen_combinations.add(combo_key)

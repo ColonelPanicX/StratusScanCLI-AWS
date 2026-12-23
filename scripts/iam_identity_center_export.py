@@ -99,6 +99,38 @@ def get_identity_center_instance():
 # User helper functions (from iam_identity_center_export.py)
 # ---------------------------------------------------------------------------
 
+UNREADABLE = 'Unreadable'
+
+
+def _n(value):
+    """Numeric value of a cell for summary math; an unreadable cell counts as 0."""
+    return value if isinstance(value, (int, float)) and not isinstance(value, bool) else 0
+
+
+def _user_status(user):
+    """ListUsers/DescribeUser do not return an active flag, so say so rather than
+    reporting every user as Active (#325, X-H03)."""
+    if 'Active' not in user:
+        return 'Not reported by API'
+    return 'Active' if user['Active'] else 'Inactive'
+
+
+def _status_count(users, status):
+    """Count users with a status; 'Not reported by API' when no user has one."""
+    if not any(u.get('Status') in ('Active', 'Inactive') for u in users):
+        return 'Not reported by API'
+    return len([u for u in users if u.get('Status') == status])
+
+
+def _count_items(joined):
+    """Count items in a comma-joined cell; an unreadable cell stays unreadable."""
+    if joined in (UNREADABLE, 'Unknown', 'Service Not Available'):
+        return UNREADABLE
+    if joined == 'None':
+        return 0
+    return len(joined.split(', '))
+
+
 def get_user_email(user):
     """Extract email from user object."""
     emails = user.get('Emails', [])
@@ -125,7 +157,7 @@ def get_user_email_verified(user):
     return False
 
 
-@utils.aws_error_handler("Getting user group memberships", default_return='Unknown')
+@utils.aws_error_handler("Getting user group memberships", default_return='Unreadable')
 def get_user_group_memberships(identitystore_client, identity_store_id, user_id):
     """
     Get group memberships for a user.
@@ -160,15 +192,21 @@ def get_user_group_memberships(identitystore_client, identity_store_id, user_id)
     return ', '.join(group_names) if group_names else 'None'
 
 
-@utils.aws_error_handler("Getting user account assignments", default_return='Unknown')
+@utils.aws_error_handler("Getting user account assignments", default_return='Unreadable')
 def get_user_account_assignments(sso_admin_client, instance_arn, user_id):
+    """Account assignments for a user ('account:permission_set', comma-joined)."""
+    return get_user_account_assignments_for(sso_admin_client, instance_arn, user_id, 'USER')
+
+
+def get_user_account_assignments_for(sso_admin_client, instance_arn, principal_id, principal_type):
     """
-    Get AWS account assignments for a user.
+    Get AWS account assignments for a user or group principal.
 
     Args:
         sso_admin_client: boto3 sso-admin client
         instance_arn: IAM Identity Center instance ARN
-        user_id: User ID
+        principal_id: User or group ID
+        principal_type: 'USER' or 'GROUP'
 
     Returns:
         str: Comma-separated list of account assignments (account:permission_set format)
@@ -188,31 +226,30 @@ def get_user_account_assignments(sso_admin_client, instance_arn, user_id):
     assignments = []
     ps_name_cache = {}
 
-    try:
-        paginator = sso_admin_client.get_paginator('list_account_assignments_for_principal')
-        for page in paginator.paginate(
-            InstanceArn=instance_arn,
-            PrincipalId=user_id,
-            PrincipalType='USER'
-        ):
-            for assignment in page.get('AccountAssignments', []):
-                account_id = assignment.get('AccountId', '')
-                permission_set_arn = assignment.get('PermissionSetArn', '')
-                account_name = accounts.get(account_id, account_id)
+    # A failure here propagates to the decorator, which records it and returns
+    # 'Unreadable'; swallowing it would report a failed lookup as 'None'.
+    paginator = sso_admin_client.get_paginator('list_account_assignments_for_principal')
+    for page in paginator.paginate(
+        InstanceArn=instance_arn,
+        PrincipalId=principal_id,
+        PrincipalType=principal_type
+    ):
+        for assignment in page.get('AccountAssignments', []):
+            account_id = assignment.get('AccountId', '')
+            permission_set_arn = assignment.get('PermissionSetArn', '')
+            account_name = accounts.get(account_id, account_id)
 
-                if permission_set_arn not in ps_name_cache:
-                    try:
-                        ps_response = sso_admin_client.describe_permission_set(
-                            InstanceArn=instance_arn,
-                            PermissionSetArn=permission_set_arn
-                        )
-                        ps_name_cache[permission_set_arn] = ps_response['PermissionSet'].get('Name', 'Unknown')
-                    except Exception:
-                        ps_name_cache[permission_set_arn] = permission_set_arn.split('/')[-1]
+            if permission_set_arn not in ps_name_cache:
+                try:
+                    ps_response = sso_admin_client.describe_permission_set(
+                        InstanceArn=instance_arn,
+                        PermissionSetArn=permission_set_arn
+                    )
+                    ps_name_cache[permission_set_arn] = ps_response['PermissionSet'].get('Name', 'Unknown')
+                except Exception:
+                    ps_name_cache[permission_set_arn] = permission_set_arn.split('/')[-1]
 
-                assignments.append(f"{account_name}:{ps_name_cache[permission_set_arn]}")
-    except Exception:
-        pass
+            assignments.append(f"{account_name}:{ps_name_cache[permission_set_arn]}")
 
     return ', '.join(assignments) if assignments else 'None'
 
@@ -287,7 +324,7 @@ def _build_identity_center_user_row(identitystore_client, sso_admin_client, iden
         'Given Name': user.get('Name', {}).get('GivenName', 'N/A'),
         'Family Name': user.get('Name', {}).get('FamilyName', 'N/A'),
         'Email': get_user_email(user),
-        'Status': 'Active' if user.get('Active', True) else 'Inactive',
+        'Status': _user_status(user),
         'External ID': get_user_external_id(user),
         'Groups': group_memberships,
         'AWS Accounts': account_assignments,
@@ -383,7 +420,7 @@ def get_group_external_id(group):
     return 'N/A'
 
 
-@utils.aws_error_handler("Getting group member count", default_return=0)
+@utils.aws_error_handler("Getting group member count", default_return='Unreadable')
 def get_group_member_count(identitystore_client, identity_store_id, group_id):
     """
     Get the number of members in a group.
@@ -717,19 +754,37 @@ def get_permission_set_inline_policy(sso_admin_client, instance_arn, permission_
     return response.get('InlinePolicy', '')
 
 
-@utils.aws_error_handler("Getting permission set assignments count", default_return=0)
-def get_permission_set_assignments_count(sso_admin_client, instance_arn, permission_set_arn):
-    """Get the number of account assignments for a permission set."""
-    paginator = sso_admin_client.get_paginator('list_account_assignments')
-    assignments_count = 0
+def list_permission_set_assignments(sso_admin_client, instance_arn, permission_set_arn):
+    """Return every account assignment of one permission set.
 
-    for page in paginator.paginate(
+    ListAccountAssignments requires AccountId, so first list the accounts the
+    permission set is provisioned to, then list assignments per account. Any
+    failure propagates: a partial list would be a wrong count (#325, X-H02).
+    """
+    account_ids = []
+    ids_paginator = sso_admin_client.get_paginator('list_accounts_for_provisioned_permission_set')
+    for page in ids_paginator.paginate(
         InstanceArn=instance_arn,
         PermissionSetArn=permission_set_arn
     ):
-        assignments_count += len(page.get('AccountAssignments', []))
+        account_ids.extend(page.get('AccountIds', []))
 
-    return assignments_count
+    assignments = []
+    paginator = sso_admin_client.get_paginator('list_account_assignments')
+    for account_id in account_ids:
+        for page in paginator.paginate(
+            InstanceArn=instance_arn,
+            AccountId=account_id,
+            PermissionSetArn=permission_set_arn
+        ):
+            assignments.extend(page.get('AccountAssignments', []))
+    return assignments
+
+
+@utils.aws_error_handler("Getting permission set assignments count", default_return='Unreadable')
+def get_permission_set_assignments_count(sso_admin_client, instance_arn, permission_set_arn):
+    """Get the number of account assignments for a permission set."""
+    return len(list_permission_set_assignments(sso_admin_client, instance_arn, permission_set_arn))
 
 
 @utils.aws_error_handler("Getting permission set tags", default_return='Unknown')
@@ -812,7 +867,7 @@ def collect_permission_sets(instance_arn):
                     'Session Duration': permission_set.get('SessionDuration', 'N/A'),
                     'Relay State': permission_set.get('RelayState', 'N/A'),
                     'Managed Policies': managed_policies,
-                    'Has Inline Policy': 'Yes' if inline_policy else 'No',
+                    'Has Inline Policy': UNREADABLE if inline_policy is None else ('Yes' if inline_policy else 'No'),
                     'Account Assignments': assignments_count,
                     'Created Date': permission_set.get('CreatedDate', 'N/A'),
                     'Tags': get_permission_set_tags(sso_admin_client, instance_arn, permission_set_arn)
@@ -902,14 +957,14 @@ def _build_comprehensive_user_row(identitystore_client, sso_admin_client, identi
         'Preferred Language': user.get('PreferredLanguage', 'N/A'),
         'Locale': user.get('Locale', 'N/A'),
         'Timezone': user.get('Timezone', 'N/A'),
-        'Status': 'Active' if user.get('Active', True) else 'Inactive',
+        'Status': _user_status(user),
         'External ID': get_user_external_id(user),
         'Groups': group_memberships,
         'AWS Accounts': account_assignments,
         'Applications': application_assignments,
         'Group Count': len(group_memberships.split(', ')) if group_memberships != 'None' else 0,
-        'Account Assignment Count': len(account_assignments.split(', ')) if account_assignments not in ['None', 'Unknown'] else 0,
-        'Application Assignment Count': len(application_assignments.split(', ')) if application_assignments not in ['None', 'Unknown', 'Service Not Available'] else 0,
+        'Account Assignment Count': _count_items(account_assignments),
+        'Application Assignment Count': _count_items(application_assignments),
         'Created Date': user.get('Meta', {}).get('Created', 'N/A'),
         'Last Modified': user.get('Meta', {}).get('LastModified', 'N/A'),
         'Resource Type': user.get('Meta', {}).get('ResourceType', 'N/A')
@@ -1016,51 +1071,15 @@ def get_group_member_details(identitystore_client, identity_store_id, group_id):
     return ', '.join(member_names) if member_names else 'No Members'
 
 
-@utils.aws_error_handler("Getting group account assignments", default_return='Unknown')
+@utils.aws_error_handler("Getting group account assignments", default_return='Unreadable')
 def get_group_account_assignments(sso_admin_client, instance_arn, group_id):
-    """Get AWS account assignments for a group."""
-    org_client = utils.get_boto3_client('organizations')
-    accounts = {}
-    try:
-        paginator = org_client.get_paginator('list_accounts')
-        for page in paginator.paginate():
-            for account in page.get('Accounts', []):
-                accounts[account['Id']] = account.get('Name', account['Id'])
-    except Exception:
-        pass
+    """Get AWS account assignments for a group.
 
-    paginator = sso_admin_client.get_paginator('list_account_assignments')
-    assignments = []
-
-    ps_paginator = sso_admin_client.get_paginator('list_permission_sets')
-    permission_sets = []
-    for page in ps_paginator.paginate(InstanceArn=instance_arn):
-        permission_sets.extend(page.get('PermissionSets', []))
-
-    for permission_set_arn in permission_sets:
-        try:
-            for page in paginator.paginate(
-                InstanceArn=instance_arn,
-                PermissionSetArn=permission_set_arn
-            ):
-                for assignment in page.get('AccountAssignments', []):
-                    if (assignment.get('PrincipalType') == 'GROUP' and
-                            assignment.get('PrincipalId') == group_id):
-                        account_id = assignment.get('TargetId')
-                        account_name = accounts.get(account_id, account_id)
-                        try:
-                            ps_response = sso_admin_client.describe_permission_set(
-                                InstanceArn=instance_arn,
-                                PermissionSetArn=permission_set_arn
-                            )
-                            ps_name = ps_response['PermissionSet'].get('Name', 'Unknown')
-                        except Exception:
-                            ps_name = permission_set_arn.split('/')[-1]
-                        assignments.append(f"{account_name}:{ps_name}")
-        except Exception:
-            continue
-
-    return ', '.join(assignments) if assignments else 'None'
+    The earlier version called ListAccountAssignments without AccountId (always
+    rejected, then swallowed) and read a TargetId field the API does not return,
+    so every group showed 'None' (#325).
+    """
+    return get_user_account_assignments_for(sso_admin_client, instance_arn, group_id, 'GROUP')
 
 
 def _build_comprehensive_group_row(identitystore_client, sso_admin_client, identity_store_id, instance_arn, group):
@@ -1090,7 +1109,7 @@ def _build_comprehensive_group_row(identitystore_client, sso_admin_client, ident
         'Member Count': member_count,
         'Member Details': member_details[:500],
         'Account Assignments': account_assignments,
-        'Assignment Count': len(account_assignments.split(', ')) if account_assignments not in ['None', 'Unknown'] else 0,
+        'Assignment Count': _count_items(account_assignments),
         'Created Date': group.get('Meta', {}).get('Created', 'N/A'),
         'Last Modified': group.get('Meta', {}).get('LastModified', 'N/A'),
         'Resource Type': group.get('Meta', {}).get('ResourceType', 'N/A')
@@ -1213,7 +1232,7 @@ def get_permission_set_managed_policies_detailed(sso_admin_client, instance_arn,
         }
 
 
-@utils.aws_error_handler("Getting permission set inline policy (detailed)", default_return={'exists': False, 'size': 0, 'summary': 'Unknown'})
+@utils.aws_error_handler("Getting permission set inline policy (detailed)", default_return={'exists': UNREADABLE, 'size': UNREADABLE, 'summary': UNREADABLE})
 def get_permission_set_inline_policy_detailed(sso_admin_client, instance_arn, permission_set_arn):
     """Get detailed inline policy information for a permission set."""
     try:
@@ -1301,47 +1320,48 @@ def get_permission_set_permissions_boundary(sso_admin_client, instance_arn, perm
 
 
 def get_permission_set_assignments_detailed(sso_admin_client, instance_arn, permission_set_arn):
-    """Get detailed assignment information for a permission set."""
+    """Get detailed assignment information for a permission set.
+
+    A failed lookup returns Unreadable markers, never zero counts (#325, X-H02).
+    """
     try:
-        paginator = sso_admin_client.get_paginator('list_account_assignments')
-        assignments = []
-        user_count = 0
-        group_count = 0
-
-        for page in paginator.paginate(
-            InstanceArn=instance_arn,
-            PermissionSetArn=permission_set_arn
-        ):
-            for assignment in page.get('AccountAssignments', []):
-                principal_type = assignment.get('PrincipalType')
-                principal_id = assignment.get('PrincipalId')
-                account_id = assignment.get('TargetId')
-
-                if principal_type == 'USER':
-                    user_count += 1
-                elif principal_type == 'GROUP':
-                    group_count += 1
-
-                assignments.append(f"{principal_type}: {principal_id} -> Account: {account_id}")
-
-        assignment_details = '; '.join(assignments[:10])
-        if len(assignments) > 10:
-            assignment_details += f" (and {len(assignments) - 10} more)"
-
+        raw = list_permission_set_assignments(sso_admin_client, instance_arn, permission_set_arn)
+    except Exception as e:
+        utils.record_collection_failure(
+            f"sso-admin:ListAccountAssignments ({permission_set_arn.split('/')[-1]})", str(e)
+        )
         return {
-            'total_assignments': len(assignments),
-            'user_assignments': user_count,
-            'group_assignments': group_count,
-            'details': assignment_details
+            'total_assignments': UNREADABLE,
+            'user_assignments': UNREADABLE,
+            'group_assignments': UNREADABLE,
+            'details': UNREADABLE,
         }
 
-    except Exception:
-        return {
-            'total_assignments': 0,
-            'user_assignments': 0,
-            'group_assignments': 0,
-            'details': 'Unknown'
-        }
+    assignments = []
+    user_count = 0
+    group_count = 0
+    for assignment in raw:
+        principal_type = assignment.get('PrincipalType')
+        principal_id = assignment.get('PrincipalId')
+        account_id = assignment.get('AccountId')
+
+        if principal_type == 'USER':
+            user_count += 1
+        elif principal_type == 'GROUP':
+            group_count += 1
+
+        assignments.append(f"{principal_type}: {principal_id} -> Account: {account_id}")
+
+    assignment_details = '; '.join(assignments[:10])
+    if len(assignments) > 10:
+        assignment_details += f" (and {len(assignments) - 10} more)"
+
+    return {
+        'total_assignments': len(assignments),
+        'user_assignments': user_count,
+        'group_assignments': group_count,
+        'details': assignment_details,
+    }
 
 
 def parse_duration_to_hours(duration):
@@ -1453,7 +1473,10 @@ def collect_comprehensive_permission_sets(instance_arn):
                     'Managed Policies': managed_policies['names'][:500],
                     'AWS Managed Policies': managed_policies['aws_managed'][:300],
                     'Customer Managed Policies': managed_policies['customer_managed'][:300],
-                    'Has Inline Policy': 'Yes' if inline_policy['exists'] else 'No',
+                    'Has Inline Policy': (
+                        UNREADABLE if inline_policy['exists'] == UNREADABLE
+                        else ('Yes' if inline_policy['exists'] else 'No')
+                    ),
                     'Inline Policy Size (Chars)': inline_policy['size'],
                     'Inline Policy Summary': inline_policy['summary'][:200],
                     'Permissions Boundary': permissions_boundary,
@@ -1510,10 +1533,10 @@ def _export_users_to_excel(users_data, account_id, account_name):
         users_df = utils.sanitize_for_export(utils.prepare_dataframe_for_export(users_df))
 
         total_users = len(users_data)
-        active_users = len([u for u in users_data if u.get('Status') == 'Active'])
-        inactive_users = len([u for u in users_data if u.get('Status') == 'Inactive'])
-        users_with_groups = len([u for u in users_data if u.get('Groups', 'None') != 'None'])
-        users_with_accounts = len([u for u in users_data if u.get('AWS Accounts', 'None') not in ['None', 'Unknown']])
+        active_users = _status_count(users_data, 'Active')
+        inactive_users = _status_count(users_data, 'Inactive')
+        users_with_groups = len([u for u in users_data if u.get('Groups', 'None') not in ('None', 'Unreadable')])
+        users_with_accounts = len([u for u in users_data if u.get('AWS Accounts', 'None') not in ['None', 'Unknown', 'Unreadable']])
 
         summary_data = {
             'Metric': [
@@ -1612,12 +1635,12 @@ def _export_combined_to_excel(users_data, groups_data, permission_sets_data, acc
             ],
             'Count': [
                 len(users_data),
-                len([u for u in users_data if u.get('Status') == 'Active']),
-                len([u for u in users_data if u.get('Status') == 'Inactive']),
+                _status_count(users_data, 'Active'),
+                _status_count(users_data, 'Inactive'),
                 len(groups_data),
                 len(permission_sets_data),
-                len([u for u in users_data if u.get('Groups', 'None') != 'None']),
-                len([u for u in users_data if u.get('AWS Accounts', 'None') not in ['None', 'Unknown']]),
+                len([u for u in users_data if u.get('Groups', 'None') not in ('None', 'Unreadable')]),
+                len([u for u in users_data if u.get('AWS Accounts', 'None') not in ['None', 'Unknown', 'Unreadable']]),
                 len([u for u in users_data if u.get('Applications', 'None') not in ['None', 'Unknown', 'Service Not Available']]),
                 len([p for p in permission_sets_data if p.get('Managed Policies', 'None') != 'None']),
                 len([p for p in permission_sets_data if p.get('Has Inline Policy') == 'Yes'])
@@ -1749,7 +1772,7 @@ def _export_permission_sets_to_excel(permission_sets_data, account_id, account_n
         total_ps = len(permission_sets_data)
         ps_with_managed = len([p for p in permission_sets_data if p.get('Managed Policies', 'None') != 'None'])
         ps_with_inline = len([p for p in permission_sets_data if p.get('Has Inline Policy') == 'Yes'])
-        total_assignments = sum(p.get('Account Assignments', 0) for p in permission_sets_data)
+        total_assignments = sum(_n(p.get('Account Assignments', 0)) for p in permission_sets_data)
 
         summary_data = {
             'Metric': [
@@ -1853,14 +1876,14 @@ def _export_comprehensive_to_excel(users_data, groups_data, permission_sets_data
             ],
             'Count': [
                 len(users_data),
-                len([u for u in users_data if u.get('Status') == 'Active']),
-                len([u for u in users_data if u.get('Status') == 'Inactive']),
+                _status_count(users_data, 'Active'),
+                _status_count(users_data, 'Inactive'),
                 len([u for u in users_data if u.get('Group Count', 0) > 0]),
-                len([u for u in users_data if u.get('Account Assignment Count', 0) > 0]),
-                len([u for u in users_data if u.get('Application Assignment Count', 0) > 0]),
+                len([u for u in users_data if _n(u.get('Account Assignment Count', 0)) > 0]),
+                len([u for u in users_data if _n(u.get('Application Assignment Count', 0)) > 0]),
                 len(groups_data),
-                len([g for g in groups_data if g.get('Member Count', 0) > 0]),
-                len([g for g in groups_data if g.get('Assignment Count', 0) > 0]),
+                len([g for g in groups_data if _n(g.get('Member Count', 0)) > 0]),
+                len([g for g in groups_data if _n(g.get('Assignment Count', 0)) > 0]),
                 len(permission_sets_data),
                 len([p for p in permission_sets_data if p.get('Managed Policies Count', 0) > 0]),
                 len([p for p in permission_sets_data if p.get('Has Inline Policy') == 'Yes']),
@@ -2100,6 +2123,12 @@ def main():
 
         step = 1
         choice = None
+
+        if utils.is_auto_run():
+            # prompt_menu() answers 1 (Users only) when unattended, which would
+            # silently drop groups and permission sets (#325, X-H04).
+            choice = 4
+            step = 3
 
         while True:
             if step == 1:

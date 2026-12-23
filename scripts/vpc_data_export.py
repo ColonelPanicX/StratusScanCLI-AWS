@@ -513,7 +513,12 @@ def _build_subnet_row(subnet, vpc_id, vpc_name, vpc_cidr, region, ec2_client):
 
     # Determine if subnet is public or private
     public_status = is_subnet_public(ec2_client, subnet_id, vpc_id)
-    public_private = "Public" if public_status else "Private"
+    # is_subnet_public returns "Unknown" when the route lookup failed. That string
+    # is truthy, so it used to be written as "Public" (#325, X-H12).
+    if public_status == "Unknown":
+        public_private = "Unreadable"
+    else:
+        public_private = "Public" if public_status else "Private"
 
     # Format tags as string for better readability
     tags_str = ', '.join([f"{k}={v}" for k, v in subnet_tags.items()]) if subnet_tags else 'N/A'

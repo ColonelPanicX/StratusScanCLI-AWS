@@ -71,7 +71,7 @@ Built-in cost reference data stored as static JSON files in `reference/`. No liv
 
 - Automatic partition detection from caller ARN or region
 - FIPS endpoints injected automatically for `us-gov-west-1` and `us-gov-east-1`
-- Service availability checks guard against calling services unavailable in GovCloud (Cost Explorer, Global Accelerator, Rekognition, Cognito, Comprehend, Connect, Bedrock, and others)
+- Service availability checks guard against calling services unavailable in GovCloud (Cost Explorer, Global Accelerator, Trusted Advisor, Cost Optimization Hub, and others)
 - Four IAM policy files covering Commercial/GovCloud × required/optional permission sets
 
 ---
@@ -265,7 +265,7 @@ StratusScan requires read-only access. Four purpose-built IAM policies are provi
 | `govcloud-optional-permissions.json` | Available ML/AI services in GovCloud |
 
 **GovCloud service availability notes:**
-- Global Accelerator, Cost Explorer, Trusted Advisor, Rekognition, Cognito, Comprehend, Connect, and Bedrock are not available in GovCloud — StratusScan skips these automatically
+- Global Accelerator, Cost Explorer, Trusted Advisor, and Cost Optimization Hub are not available in GovCloud — StratusScan skips these automatically. Cognito, Comprehend, Connect, Rekognition, Bedrock, and Compute Optimizer are available in GovCloud (Comprehend, Connect and Rekognition only in `us-gov-west-1`), so their exporters now run there
 - CloudFront operates outside the ITAR boundary and is excluded from GovCloud policy files
 
 All policies are compatible with both IAM (attach to users/roles) and IAM Identity Center (use as Permission Set inline policies).

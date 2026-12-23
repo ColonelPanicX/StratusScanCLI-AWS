@@ -442,19 +442,36 @@ def calculate_days_since_last_used(last_used_date):
         return "Unknown"
 
 
-def analyze_trust_policy(trust_policy_doc):
+def _principal_account_id(principal):
+    """Account ID of an AWS principal (ARN or bare 12-digit ID), else None."""
+    if not isinstance(principal, str):
+        return None
+    if re.fullmatch(r'\d{12}', principal):
+        return principal
+    if 'arn:aws' in principal:
+        match = re.search(r':(\d{12}):', principal)
+        if match:
+            return match.group(1)
+    return None
+
+
+def analyze_trust_policy(trust_policy_doc, current_account_id=None):
     """
     Analyze the trust policy to extract key information.
     Handles both arn:aws: and arn:aws-us-gov: partitions.
 
     Args:
         trust_policy_doc: Trust policy document as dict
+        current_account_id: The scanned account's ID. Principals in this account
+            are not cross-account. When None the account is unknown and any
+            account principal is reported as Unknown rather than cross-account.
 
     Returns:
         tuple: (trusted_entities, trust_summary, cross_account_info, service_usage)
     """
     trusted_entities = []
     cross_account_accounts = []
+    account_unknown = False
     services = []
 
     try:
@@ -481,15 +498,14 @@ def analyze_trust_policy(trust_policy_doc):
                             if isinstance(principal, str):
                                 if principal == '*':
                                     trusted_entities.append("Any AWS Account (*)")
-                                elif 'arn:aws' in principal:
-                                    # Extract account ID from ARN (handles both partitions)
-                                    match = re.search(r':(\d{12}):', principal)
-                                    if match:
-                                        account_id = match.group(1)
+                                elif _principal_account_id(principal):
+                                    # Extract account ID (handles both partitions)
+                                    account_id = _principal_account_id(principal)
+                                    if current_account_id is None:
+                                        account_unknown = True
+                                    elif account_id != current_account_id:
                                         cross_account_accounts.append(account_id)
-                                        trusted_entities.append(f"AWS Account: {account_id}")
-                                    else:
-                                        trusted_entities.append(f"AWS: {principal}")
+                                    trusted_entities.append(f"AWS Account: {account_id}")
                                 else:
                                     trusted_entities.append(f"AWS: {principal}")
 
@@ -523,10 +539,17 @@ def analyze_trust_policy(trust_policy_doc):
         cross_account_access = "Yes" if cross_account_accounts else "No"
         cross_account_details = ", ".join(cross_account_accounts) if cross_account_accounts else "None"
 
+        if account_unknown and not cross_account_accounts:
+            cross_account_text = "Unreadable (scanned account ID unavailable)"
+        elif cross_account_accounts:
+            cross_account_text = f"{cross_account_access} ({cross_account_details})"
+        else:
+            cross_account_text = "No"
+
         return (
             ", ".join(trusted_entities[:5]) + ("..." if len(trusted_entities) > 5 else ""),
             trust_summary,
-            f"{cross_account_access} ({cross_account_details})" if cross_account_accounts else "No",
+            cross_account_text,
             ", ".join(services) if services else "None"
         )
 
@@ -575,7 +598,9 @@ def determine_role_type(role_name, role_path, trust_policy_doc):
                             match = re.search(r':(\d{12}):', principal)
                             if match:
                                 principal_account_id = match.group(1)
-                                if current_account_id is None or principal_account_id != current_account_id:
+                                if current_account_id is None:
+                                    return "Unknown"
+                                if principal_account_id != current_account_id:
                                     return "Cross-account"
     except Exception as e:
         utils.log_warning(f"Could not determine role type from trust policy: {e}")
@@ -625,7 +650,13 @@ def _build_role_row(iam_client, role):
     max_session_duration = role.get('MaxSessionDuration', 3600) // 3600
 
     trust_policy_doc = role.get('AssumeRolePolicyDocument', {})
-    trusted_entities, trust_summary, cross_account_info, service_usage = analyze_trust_policy(trust_policy_doc)
+    try:
+        scanned_account_id, _ = utils.get_account_info()
+    except Exception:
+        scanned_account_id = None
+    trusted_entities, trust_summary, cross_account_info, service_usage = analyze_trust_policy(
+        trust_policy_doc, scanned_account_id
+    )
 
     role_type = determine_role_type(role_name, role_path, trust_policy_doc)
 

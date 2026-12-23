@@ -362,16 +362,25 @@ def generate_summary(cas: list[dict[str, Any]],
         'Details': 'Online Certificate Status Protocol configured'
     })
 
-    # Certificates summary
-    total_certificates = len(certificates)
-    issued_certs = sum(1 for cert in certificates if cert.get('Status', '') == 'ISSUED')
-    revoked_certs = sum(1 for cert in certificates if cert.get('Status', '') == 'REVOKED')
-
-    summary.append({
-        'Metric': 'Total Certificates (Sample)',
-        'Count': total_certificates,
-        'Details': f'Issued: {issued_certs}, Revoked: {revoked_certs} (Limited to 50 per CA)'
-    })
+    # Certificates summary. ACM Private CA has no API that lists issued
+    # certificates, so the collector returns nothing. A count of 0 (and the old
+    # "Limited to 50 per CA" sample claim) described data that was never
+    # collected; say so instead (#325, X-M08).
+    if certificates:
+        total_certificates = len(certificates)
+        issued_certs = sum(1 for cert in certificates if cert.get('Status', '') == 'ISSUED')
+        revoked_certs = sum(1 for cert in certificates if cert.get('Status', '') == 'REVOKED')
+        summary.append({
+            'Metric': 'Certificates Collected',
+            'Count': total_certificates,
+            'Details': f'Issued: {issued_certs}, Revoked: {revoked_certs}'
+        })
+    else:
+        summary.append({
+            'Metric': 'Issued Certificates',
+            'Count': 'Not collected',
+            'Details': 'ACM Private CA has no API to list issued certificates'
+        })
 
     # Permissions summary
     total_permissions = len(permissions)

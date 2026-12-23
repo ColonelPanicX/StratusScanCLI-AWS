@@ -71,9 +71,11 @@ def check_compute_optimizer_availability(region):
     """
     compute_optimizer = utils.get_boto3_client('compute-optimizer', region_name=region)
     enrollment = compute_optimizer.get_enrollment_status()
-    status = enrollment.get('status', 'NOT_ENROLLED')
+    # The API returns Active | Inactive | Pending | Failed (mixed case); the old
+    # comparison to 'ACTIVE' rejected every enrolled account (#325, X-H05).
+    status = enrollment.get('status', 'Unknown')
 
-    if status == 'ACTIVE':
+    if status == 'Active':
         print(f"Compute Optimizer is enrolled and active in {region}")
         return True
     else:

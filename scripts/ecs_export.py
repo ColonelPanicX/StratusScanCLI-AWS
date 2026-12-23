@@ -319,6 +319,38 @@ def _build_container_row(cluster_name: str, context: dict, task: dict, container
     }
 
 
+def _unreadable_row(cluster_name: str, service_name: str, reason: str) -> dict[str, Any]:
+    """A row for a cluster/service whose detail could not be read.
+
+    Keeps the resource identifier in the inventory instead of dropping it
+    (#325, X-H09); every detail column says Unreadable.
+    """
+    unreadable = 'Unreadable'
+    return {
+        'Cluster Name': cluster_name,
+        'Service Name': service_name,
+        'Task Definition': unreadable,
+        'Task Family': unreadable,
+        'Task Revision': unreadable,
+        'Task Status': unreadable,
+        'Launch Type': unreadable,
+        'Desired Task Count': unreadable,
+        'Running Task Count': unreadable,
+        'CPU Allocation': unreadable,
+        'Memory Allocation': unreadable,
+        'Container Name': unreadable,
+        'Image Used': unreadable,
+        'Port Mappings': unreadable,
+        'ELB Target Group': unreadable,
+        'Network Mode': unreadable,
+        'Subnet IDs': unreadable,
+        'Security Groups': unreadable,
+        'IAM Role': unreadable,
+        'Created At': unreadable,
+        'Read Failure': reason,
+    }
+
+
 def _build_cluster_rows(ecs_client, elbv2_client, cluster_arn: str, region: str) -> list[dict[str, Any]]:
     """
     Build all export rows (service/task/container entries) for a single cluster.
@@ -363,35 +395,78 @@ def _build_cluster_rows(ecs_client, elbv2_client, cluster_arn: str, region: str)
             include=['TAGS']
         )
 
+        # describe_services reports per-service problems in a `failures` array
+        # with a 200 response; ignoring it dropped those services (#325, X-H09).
+        for failure in service_response.get('failures', []):
+            arn = failure.get('arn', 'Unknown')
+            reason = failure.get('reason', 'Unknown')
+            utils.record_collection_failure(
+                f"ecs:DescribeServices ({cluster_name}/{arn.split('/')[-1]})", reason
+            )
+            rows.append(_unreadable_row(cluster_name, arn.split('/')[-1], reason))
+
         for service in service_response['services']:
             service_name = service.get('serviceName', 'Unknown')
             print(f"      Processing service: {service_name}")
 
-            context = _build_service_context(ecs_client, elbv2_client, service)
-
-            # Get tasks for this service to get task status
-            task_arns = []
-            tasks_paginator = ecs_client.get_paginator('list_tasks')
-            for page in tasks_paginator.paginate(cluster=cluster_arn, serviceName=service_name):
-                task_arns.extend(page['taskArns'])
-
-            # If there are no tasks, we still want to show the service
-            if not task_arns:
-                rows.append(_build_service_no_tasks_row(cluster_name, context))
-                continue
-
-            # Get details for each task
-            for k in range(0, len(task_arns), 100):  # describe_tasks has a limit of 100 tasks per call
-                task_batch = task_arns[k:k + 100]
-
-                task_response = ecs_client.describe_tasks(
-                    cluster=cluster_arn,
-                    tasks=task_batch
+            try:
+                rows.extend(
+                    _build_service_rows(ecs_client, elbv2_client, cluster_arn, cluster_name, service)
                 )
+            except Exception as e:
+                # One service failing must not discard the rows already built
+                # for the cluster; keep the service as an unreadable row.
+                utils.record_collection_failure(
+                    f"ecs:service detail ({cluster_name}/{service_name})", str(e)
+                )
+                rows.append(_unreadable_row(cluster_name, service_name, str(e)))
 
-                for task in task_response['tasks']:
-                    for container in task.get('containers', []):
-                        rows.append(_build_container_row(cluster_name, context, task, container))
+    return rows
+
+
+def _build_service_rows(
+    ecs_client, elbv2_client, cluster_arn: str, cluster_name: str, service: dict[str, Any]
+) -> list[dict[str, Any]]:
+    """Build the rows (no-task row or one row per container) for one service."""
+    service_name = service.get('serviceName', 'Unknown')
+    rows: list[dict[str, Any]] = []
+
+    context = _build_service_context(ecs_client, elbv2_client, service)
+
+    # Get tasks for this service to get task status
+    task_arns = []
+    tasks_paginator = ecs_client.get_paginator('list_tasks')
+    for page in tasks_paginator.paginate(cluster=cluster_arn, serviceName=service_name):
+        task_arns.extend(page['taskArns'])
+
+    # If there are no tasks, we still want to show the service
+    if not task_arns:
+        rows.append(_build_service_no_tasks_row(cluster_name, context))
+        return rows
+
+    # Get details for each task
+    for k in range(0, len(task_arns), 100):  # describe_tasks has a limit of 100 tasks per call
+        task_batch = task_arns[k:k + 100]
+
+        task_response = ecs_client.describe_tasks(
+            cluster=cluster_arn,
+            tasks=task_batch
+        )
+
+        # Tasks that describe_tasks could not return come back in `failures`.
+        for failure in task_response.get('failures', []):
+            arn = failure.get('arn', 'Unknown')
+            reason = failure.get('reason', 'Unknown')
+            utils.record_collection_failure(
+                f"ecs:DescribeTasks ({cluster_name}/{service_name}/{arn.split('/')[-1]})", reason
+            )
+            row = _unreadable_row(cluster_name, service_name, reason)
+            row['Task Status'] = f"Unreadable ({arn.split('/')[-1]})"
+            rows.append(row)
+
+        for task in task_response['tasks']:
+            for container in task.get('containers', []):
+                rows.append(_build_container_row(cluster_name, context, task, container))
 
     return rows
 
@@ -439,8 +514,11 @@ def _scan_ecs_region(region: str) -> list[dict[str, Any]]:
         try:
             ecs_resources.extend(_build_cluster_rows(ecs_client, elbv2_client, cluster_arn, region))
         except Exception as e:
-            # One malformed cluster is skipped, not fatal to the region.
-            utils.log_error(f"Skipping malformed ECS cluster in {region}: {cluster_arn}", e)
+            # One malformed cluster is not fatal to the region. Its identifier
+            # stays in the inventory as an unreadable row (#325, X-H09).
+            utils.log_error(f"Could not read ECS cluster in {region}: {cluster_arn}", e)
+            utils.record_collection_failure(f"ecs:cluster detail ({cluster_arn.split('/')[-1]})", str(e))
+            ecs_resources.append(_unreadable_row(cluster_arn.split('/')[-1], 'Unreadable', str(e)))
             continue
 
     return ecs_resources
@@ -520,6 +598,11 @@ def get_standalone_tasks_from_region(region: str) -> list[dict[str, Any]]:
                 batch = all_task_arns[i:i + 100]
                 try:
                     response = ecs_client.describe_tasks(cluster=cluster_arn, tasks=batch)
+                    for failure in response.get('failures', []):
+                        utils.record_collection_failure(
+                            f"ecs:DescribeTasks ({cluster_name}/{failure.get('arn', 'Unknown').split('/')[-1]})",
+                            failure.get('reason', 'Unknown'),
+                        )
                     for task in response.get('tasks', []):
                         group = task.get('group', '')
                         # Service-managed tasks have group = "service:<name>"

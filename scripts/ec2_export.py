@@ -370,8 +370,8 @@ def get_attached_volumes(ec2_client, instance, volumes_map=None):
                 if volumes_map and volume_id in volumes_map:
                     vol = volumes_map[volume_id]
                     volume_info[volume_id] = {
-                        'size': vol.get('Size', 0),
-                        'type': vol.get('VolumeType', 'standard')
+                        'size': vol.get('Size'),
+                        'type': vol.get('VolumeType')
                     }
                 else:
                     try:
@@ -379,19 +379,23 @@ def get_attached_volumes(ec2_client, instance, volumes_map=None):
                         if volumes and 'Volumes' in volumes and len(volumes['Volumes']) > 0:
                             vol = volumes['Volumes'][0]
                             volume_info[volume_id] = {
-                                'size': vol.get('Size', 0),
-                                'type': vol.get('VolumeType', 'standard')
+                                'size': vol.get('Size'),
+                                'type': vol.get('VolumeType')
                             }
+                        else:
+                            volume_info[volume_id] = {'size': None, 'type': None}
                     except Exception as e:
                         utils.log_warning(f"Error getting volume info for {volume_id}: {e}")
-                        volume_info[volume_id] = {'size': 0, 'type': 'standard'}
+                        # An unreadable volume is unknown, not a 0 GiB volume (#325, X-H39).
+                        volume_info[volume_id] = {'size': None, 'type': None}
 
     except Exception as e:
         utils.log_warning(f"Error getting attached volumes: {e}")
 
     return attached_volumes, volume_info
 
-def calculate_storage_cost(root_size, root_type, attached_volume_info, storage_pricing):
+def calculate_storage_cost(root_size, root_type, attached_volume_info, storage_pricing,
+                           root_volume_expected=False):
     """
     Calculate total monthly storage cost for all volumes
 
@@ -400,6 +404,9 @@ def calculate_storage_cost(root_size, root_type, attached_volume_info, storage_p
         root_type (str): Type of root volume (gp3, gp2, etc.)
         attached_volume_info (dict): Dictionary of volume IDs to their info (size, type)
         storage_pricing (dict): Storage pricing data
+        root_volume_expected (bool): True when the instance has an EBS root volume.
+            Its size/type being unreadable then makes the total 'N/A' instead of
+            silently contributing nothing.
 
     Returns:
         float or str: Total monthly storage cost or 'N/A'
@@ -408,6 +415,8 @@ def calculate_storage_cost(root_size, root_type, attached_volume_info, storage_p
         total_cost = 0.0
 
         # Calculate root volume cost
+        if root_volume_expected and (root_size == 'N/A' or root_type == 'N/A'):
+            return 'N/A'
         if root_size != 'N/A' and root_type != 'N/A':
             root_price = storage_pricing.get(root_type)
             if root_price is None:
@@ -416,8 +425,10 @@ def calculate_storage_cost(root_size, root_type, attached_volume_info, storage_p
 
         # Calculate attached volumes cost
         for _vol_id, vol_info in attached_volume_info.items():
-            vol_size = vol_info.get('size', 0)
-            vol_type = vol_info.get('type', 'gp3')
+            vol_size = vol_info.get('size')
+            vol_type = vol_info.get('type')
+            if vol_size is None or vol_type is None:
+                return 'N/A'
             vol_price = storage_pricing.get(vol_type)
             if vol_price is None:
                 return 'N/A'
@@ -534,17 +545,15 @@ def _build_instance_row(instance, region, ec2_client, pricing_data, storage_pric
         root_device_size,
         root_volume_type,
         attached_vol_info,
-        storage_pricing
+        storage_pricing,
+        root_volume_expected=(root_volume_id != 'N/A'),
     )
 
     # Calculate total monthly cost
+    # A total needs every component; a partial sum would look like a real total.
     total_monthly_cost = 'N/A'
     if monthly_cost != 'N/A' and storage_cost != 'N/A':
         total_monthly_cost = round(float(monthly_cost) + float(storage_cost), 2)
-    elif monthly_cost != 'N/A':
-        total_monthly_cost = float(monthly_cost)
-    elif storage_cost != 'N/A':
-        total_monthly_cost = float(storage_cost)
 
     # Extract instance information
     return {

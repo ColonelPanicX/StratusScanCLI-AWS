@@ -82,12 +82,20 @@ def get_bucket_region(bucket_name):
     location = response.get('LocationConstraint')
 
     # In AWS, handle the location constraint differently
-    if location is None:
+    if location is None or location == '':
         # AWS returns None for buckets in us-east-1 (the S3 classic region)
         return 'us-east-1'
+    # Legacy value: GetBucketLocation returns "EU" for buckets created with the
+    # old EU constraint; it is not a region name and means eu-west-1.
+    if location == 'EU':
+        return 'eu-west-1'
     return location
 
-@utils.aws_error_handler("Getting bucket object count", default_return=0)
+UNREADABLE = "Unreadable"
+NO_METRIC = "No metric data"
+
+
+@utils.aws_error_handler("Getting bucket object count", default_return=UNREADABLE)
 def get_bucket_object_count(bucket_name, region):
     """
     Get the approximate number of objects in a bucket using CloudWatch S3 metrics.
@@ -125,7 +133,8 @@ def get_bucket_object_count(bucket_name, region):
         latest = sorted(datapoints, key=lambda x: x['Timestamp'])[-1]
         return int(latest['Average'])
 
-    return 0
+    # No datapoint is a missing measurement, not an empty bucket.
+    return NO_METRIC
 
 def check_storage_lens_availability():
     """
@@ -239,16 +248,17 @@ def get_latest_storage_lens_data(account_id):
                         )
 
                         # Process metrics if available
-                        size_bytes = 0
-                        obj_count = 0
+                        # A metric with no datapoint stays None (missing), not 0.
+                        size_bytes = None
+                        obj_count = None
 
-                        if 'Datapoints' in size_response and len(size_response['Datapoints']) > 0:
+                        if size_response.get('Datapoints'):
                             size_bytes = size_response['Datapoints'][0]['Average']
 
-                        if 'Datapoints' in objects_response and len(objects_response['Datapoints']) > 0:
+                        if objects_response.get('Datapoints'):
                             obj_count = int(objects_response['Datapoints'][0]['Average'])
 
-                        if size_bytes > 0 or obj_count > 0:
+                        if size_bytes is not None or obj_count is not None:
                             region_data[bucket_name] = {
                                 'size_bytes': size_bytes,
                                 'object_count': obj_count
@@ -354,21 +364,29 @@ def _build_bucket_row(bucket, region, storage_lens_data, standard_rate, account_
         }
 
     # Initialize size and object count
-    size_bytes = 0
-    object_count = 0
+    size_bytes = None
+    object_count = NO_METRIC
 
     # Try to get info from Storage Lens if available
     if bucket_name in storage_lens_data:
-        size_bytes = storage_lens_data[bucket_name].get('size_bytes', 0)
-        object_count = storage_lens_data[bucket_name].get('object_count', 0)
+        size_bytes = storage_lens_data[bucket_name].get('size_bytes')
+        object_count = storage_lens_data[bucket_name].get('object_count')
+        if object_count is None:
+            object_count = NO_METRIC
         size_source = "Storage Lens/CloudWatch"
+    elif region == UNREADABLE:
+        # The bucket's region could not be read, so no regional metric call is valid.
+        object_count = UNREADABLE
+        size_source = "Not Available"
     else:
         # Fall back to counting objects directly
         object_count = get_bucket_object_count(bucket_name, region)
         size_source = "Not Available"
 
-    # Convert size to MB
-    size_mb = convert_to_mb(size_bytes)
+    # Convert size to MB; a missing size is not 0 MB.
+    size_mb = convert_to_mb(size_bytes) if size_bytes is not None else (
+        UNREADABLE if region == UNREADABLE else NO_METRIC
+    )
 
     # Get owner information
     owner_id = utils.get_account_name_formatted(account_id)
@@ -377,6 +395,9 @@ def _build_bucket_row(bucket, region, storage_lens_data, standard_rate, account_
     if standard_rate is None:
         monthly_cost = 'N/A'
         cost_note = 'S3 Standard rate unavailable'
+    elif not isinstance(size_mb, (int, float)):
+        monthly_cost = 'N/A'
+        cost_note = 'Size data unavailable'
     elif size_source != "Not Available" and size_mb > 0:
         monthly_cost = round(size_mb / 1024 * standard_rate, 4)
         cost_note = 'Standard storage estimate only'
@@ -454,21 +475,32 @@ def get_s3_buckets_info(use_storage_lens=False, target_region=None, skip_size=Fa
 
     # Filter the buckets based on the target AWS region
     buckets_to_process = []
+    bucket_regions = {}
     for bucket in response.get('Buckets', []):
         bucket_name = bucket.get('Name')
         if not bucket_name:
             continue
 
         # Get the bucket's region if we need to filter
-        if target_region:
-            region = get_bucket_region(bucket_name)
+        region = get_bucket_region(bucket_name)
+        bucket_regions[bucket_name] = region
 
+        if region == "unknown":
+            # A bucket whose region cannot be read cannot be filtered out: it may
+            # be in scope. Keep it, marked unreadable, and record the failure
+            # (previously "unknown" failed the region filter and the bucket
+            # vanished without a trace; #325, C-H2).
+            utils.record_collection_failure(
+                f"s3:GetBucketLocation ({bucket_name})",
+                "bucket region could not be read; bucket kept with Region 'Unreadable'",
+            )
+            buckets_to_process.append(bucket)
+        elif target_region:
             # Only include buckets in the specified AWS region
             if region == target_region:
                 buckets_to_process.append(bucket)
         else:
             # For all regions, check if bucket is in any AWS region
-            region = get_bucket_region(bucket_name)
             if utils.is_aws_region(region):
                 buckets_to_process.append(bucket)
 
@@ -488,7 +520,9 @@ def get_s3_buckets_info(use_storage_lens=False, target_region=None, skip_size=Fa
         utils.log_info(f"[{progress:.1f}%] Processing bucket {i}/{total_buckets}: {bucket_name}")
 
         # Get the bucket's region if we haven't already
-        region = target_region or get_bucket_region(bucket_name)
+        region = bucket_regions.get(bucket_name) or get_bucket_region(bucket_name)
+        if region == "unknown":
+            region = UNREADABLE
 
         try:
             bucket_info = _build_bucket_row(

@@ -2268,6 +2268,17 @@ ACCOUNT_STATUS_SCANNED = "SCANNED"        # role assumed, exporters ran
 ACCOUNT_STATUS_ROLE_FAILED = "ROLE FAILED"  # could not assume the scan role — skipped
 
 
+def organization_account_state(account: dict[str, Any]) -> str:
+    """
+    Return an Organizations account's lifecycle state.
+
+    ``State`` is the current field; ``Status`` is retired on 12.09.2027, so it is
+    only a fallback for responses that carry no ``State``. Returns ``""`` when
+    neither is present.
+    """
+    return account.get("State") or account.get("Status") or ""
+
+
 def list_organization_accounts(active_only: bool = True) -> list[dict[str, str]]:
     """
     Enumerate accounts in the AWS Organization via ``organizations:ListAccounts``.
@@ -2291,7 +2302,7 @@ def list_organization_accounts(active_only: bool = True) -> list[dict[str, str]]
     paginator = client.get_paginator("list_accounts")
     for page in paginator.paginate():
         for a in page.get("Accounts", []):
-            status = a.get("Status", "")
+            status = organization_account_state(a)
             if active_only and status != "ACTIVE":
                 continue
             accounts.append({
@@ -5586,19 +5597,12 @@ def is_service_available_in_partition(service: str, partition: str = "aws") -> b
         "ce",
         "globalaccelerator",
         "trustedadvisor",
-        "compute-optimizer",
         "cost-optimization-hub",
         "appstream",
         "chime",
         "sumerian",
         "gamelift",
         "robomaker",
-        "cognito-idp",
-        "cognito-identity",
-        "comprehend",
-        "connect",
-        "rekognition",
-        "bedrock",
         # Not offered in GovCloud per AWS Capabilities by Region (09.2026)
         "apprunner",
         "appsync",

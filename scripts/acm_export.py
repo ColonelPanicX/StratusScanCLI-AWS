@@ -46,6 +46,17 @@ except ImportError:
 args = utils.parse_script_args("Export AWS Certificate Manager certificates to Excel")
 
 
+# ListCertificates returns only RSA_1024 and RSA_2048 certificates unless the key
+# types are named (docs.aws.amazon.com/acm/latest/APIReference/API_Filters.html).
+# Without this, ECDSA and larger-RSA certificates never reach the inventory.
+ALL_KEY_TYPES_FILTER = {
+    'keyTypes': [
+        'RSA_1024', 'RSA_2048', 'RSA_3072', 'RSA_4096',
+        'EC_prime256v1', 'EC_secp384r1', 'EC_secp521r1',
+    ]
+}
+
+
 def _build_certificate_row(cert_summary: dict, region: str, acm_client) -> dict[str, Any]:
     """
     Build a single ACM certificate export row, enriching the summary with a
@@ -205,7 +216,7 @@ def scan_acm_certificates_in_region(region: str) -> list[dict[str, Any]]:
     paginator = acm_client.get_paginator('list_certificates')
     regional_certificates = []
 
-    for page in paginator.paginate():
+    for page in paginator.paginate(Includes=ALL_KEY_TYPES_FILTER):
         certificates = page.get('CertificateSummaryList', [])
 
         for cert_summary in certificates:
@@ -271,7 +282,7 @@ def scan_certificate_validation_details_in_region(region: str) -> list[dict[str,
         # Get all certificates first
         cert_paginator = acm_client.get_paginator('list_certificates')
 
-        for cert_page in cert_paginator.paginate():
+        for cert_page in cert_paginator.paginate(Includes=ALL_KEY_TYPES_FILTER):
             certificates = cert_page.get('CertificateSummaryList', [])
 
             for cert_summary in certificates:
