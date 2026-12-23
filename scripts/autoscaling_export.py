@@ -329,8 +329,12 @@ def _resolve_instance_specs(region: str, instance_types: set) -> dict[str, dict[
             ec2_client = utils.get_boto3_client('ec2', region_name=region)
             for index in range(0, len(unknown), 100):
                 chunk = unknown[index:index + 100]
-                response = ec2_client.describe_instance_types(InstanceTypes=chunk)
-                for entry in response.get('InstanceTypes', []):
+                for entry in (
+                    e for page in utils.iter_pages(
+                        ec2_client, 'describe_instance_types', InstanceTypes=chunk
+                    )
+                    for e in page.get('InstanceTypes', [])
+                ):
                     memory_mib = (entry.get('MemoryInfo') or {}).get('SizeInMiB')
                     specs[entry['InstanceType']] = {
                         'vcpu': (entry.get('VCpuInfo') or {}).get('DefaultVCpus'),
@@ -1376,7 +1380,15 @@ def _scan_warm_pools_region(region: str) -> list[dict[str, Any]]:
 
     for asg_name in _list_asg_names(asg_client):
         try:
-            response = asg_client.describe_warm_pool(AutoScalingGroupName=asg_name)
+            # The group's warm-pool instances are paged; the configuration is
+            # the same on every page.
+            response = {}
+            warm_instances: list = []
+            for page in utils.iter_pages(
+                asg_client, 'describe_warm_pool', AutoScalingGroupName=asg_name
+            ):
+                response = response or page
+                warm_instances.extend(page.get('Instances', []) or [])
         except Exception as e:
             # One group's warm pool failing must not discard the region.
             utils.log_warning(f"Could not describe warm pool for {asg_name} in {region}: {e}")
@@ -1386,7 +1398,7 @@ def _scan_warm_pools_region(region: str) -> list[dict[str, Any]]:
         if not configuration:
             continue
 
-        instances = response.get('Instances', []) or []
+        instances = warm_instances
         reuse_policy = configuration.get('InstanceReusePolicy') or {}
 
         rows.append({

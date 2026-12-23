@@ -465,7 +465,17 @@ def export_to_excel(all_findings_data, account_id, account_name, truncated=False
         data_frames['Overall Summary'] = summary_df
 
         # Save using utils function for multi-sheet Excel
-        output_path = utils.save_multiple_dataframes_to_excel(data_frames, filename)
+        output_path = utils.save_multiple_dataframes_to_excel(
+            utils.with_coverage_notes(data_frames, [
+                ('Finding filter: severity', 'Only CRITICAL, HIGH, MEDIUM and LOW findings; INFORMATIONAL findings are excluded.'),
+                ('Finding filter: workflow status', 'Only NEW and NOTIFIED findings; SUPPRESSED and RESOLVED findings are excluded.'),
+                ('Finding filter: record state', 'Only ACTIVE findings; ARCHIVED findings are excluded.'),
+                ('Finding cap', 'At most 10,000 findings per region are collected; the Overall Summary carries a NOTICE row when a region reached it.'),
+                ('Resources per finding', 'Resource columns list at most the first 10 resources of a finding, with IDs longer than 40 characters shortened.'),
+                ('Standards per finding', 'At most the first 5 associated standards of a finding are listed.'),
+            ]),
+            filename,
+        )
 
         if output_path:
             utils.log_success("AWS Security Hub data exported successfully!")

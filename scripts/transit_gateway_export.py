@@ -420,17 +420,29 @@ def scan_transit_gateway_routes_in_region(region: str) -> list[dict[str, Any]]:
 
                 try:
                     # Get routes for this route table
-                    routes_response = ec2.search_transit_gateway_routes(
+                    # MaxResults 1000 is the API maximum. Newer SDKs follow
+                    # NextToken; an SDK without it can return only 1000 routes
+                    # and sets AdditionalRoutesAvailable, which is a recorded
+                    # failure rather than a silently short route table.
+                    routes = []
+                    for routes_page in utils.iter_pages(
+                        ec2, 'search_transit_gateway_routes',
                         TransitGatewayRouteTableId=rt_id,
+                        MaxResults=1000,
                         Filters=[
                             {
                                 'Name': 'state',
                                 'Values': ['active', 'blackhole']
                             }
-                        ]
-                    )
-
-                    routes = routes_response.get('Routes', [])
+                        ],
+                    ):
+                        routes.extend(routes_page.get('Routes', []))
+                        if routes_page.get('AdditionalRoutesAvailable') and not routes_page.get('NextToken'):
+                            utils.record_collection_failure(
+                                f"ec2:SearchTransitGatewayRoutes {rt_id} ({region})",
+                                "more routes exist than the 1000 returned and this SDK "
+                                "cannot page them; upgrade boto3/botocore",
+                            )
 
                     for route in routes:
                         destination_cidr = route.get('DestinationCidrBlock', 'N/A')
@@ -565,7 +577,13 @@ def export_transit_gateway_data(account_id: str, account_name: str):
 
         # Save using utils module for consistent formatting
         try:
-            output_path = utils.save_multiple_dataframes_to_excel(data_frames, final_excel_file)
+            output_path = utils.save_multiple_dataframes_to_excel(
+                utils.with_coverage_notes(data_frames, [
+                    ('Routes', 'Only routes in state active or blackhole are listed; routes in any '
+                               'other state are not collected. Every route table is read to the last page.'),
+                ]),
+                final_excel_file,
+            )
 
             if output_path:
                 utils.log_success("Transit Gateway data exported successfully!")

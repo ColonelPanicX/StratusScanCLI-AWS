@@ -334,7 +334,7 @@ def _run_export(account_id: str, account_name: str, regions: list) -> None:
         all_principals.extend(principals)
 
     all_artifacts: list[dict[str, Any]] = []
-    for product in all_products[:10]:
+    for product in all_products:
         product_id = product.get('ProductId')
         product_region = product.get('Region')
         if not product_id or product_id == 'N/A' or not product_region:

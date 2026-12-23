@@ -82,10 +82,7 @@ def get_all_recommendations(client):
         paginator = client.get_paginator('list_recommendations')
         page_iterator = paginator.paginate(
             includeAllRecommendations=True,
-            PaginationConfig={
-                'MaxItems': 10000,
-                'PageSize': 100
-            }
+            PaginationConfig={'PageSize': 100}
         )
 
         for page in page_iterator:

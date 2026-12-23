@@ -472,7 +472,12 @@ def main():
         filename = utils.create_export_filename(account_name, 'codepipeline', region_suffix)
 
         utils.log_info(f"Exporting to {filename}...")
-        utils.save_multiple_dataframes_to_excel(dataframes, filename)
+        utils.save_multiple_dataframes_to_excel(
+            utils.with_coverage_notes(dataframes, [
+                ('Recent Executions', 'A sample, not a full history: the 10 most recent executions per pipeline. Older executions are not collected. Pipelines are collected in full.'),
+            ]),
+            filename,
+        )
 
         # Log summary
     else:

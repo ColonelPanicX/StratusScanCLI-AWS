@@ -74,8 +74,10 @@ def get_identity_center_instance():
     home_region = utils.get_partition_default_region()
     sso_admin_client = utils.get_boto3_client('sso-admin', region_name=home_region)
 
-    response = sso_admin_client.list_instances()
-    instances = response.get('Instances', [])
+    instances = [
+        i for page in utils.iter_pages(sso_admin_client, 'list_instances')
+        for i in page.get('Instances', [])
+    ]
 
     if not instances:
         utils.log_warning("No IAM Identity Center instances found in this account.")
@@ -790,11 +792,13 @@ def get_permission_set_assignments_count(sso_admin_client, instance_arn, permiss
 @utils.aws_error_handler("Getting permission set tags", default_return='Unknown')
 def get_permission_set_tags(sso_admin_client, instance_arn, permission_set_arn):
     """Get tags for a permission set."""
-    response = sso_admin_client.list_tags_for_resource(
-        InstanceArn=instance_arn,
-        ResourceArn=permission_set_arn
-    )
-    tags = response.get('Tags', [])
+    tags = [
+        t for page in utils.iter_pages(
+            sso_admin_client, 'list_tags_for_resource',
+            InstanceArn=instance_arn, ResourceArn=permission_set_arn,
+        )
+        for t in page.get('Tags', [])
+    ]
     tag_strings = [f"{tag['Key']}={tag['Value']}" for tag in tags]
     return ', '.join(tag_strings) if tag_strings else 'None'
 

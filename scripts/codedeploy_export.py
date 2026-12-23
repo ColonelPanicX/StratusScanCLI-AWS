@@ -494,7 +494,12 @@ def main():
         filename = utils.create_export_filename(account_name, 'codedeploy', region_suffix)
 
         utils.log_info(f"Exporting to {filename}...")
-        utils.save_multiple_dataframes_to_excel(dataframes, filename)
+        utils.save_multiple_dataframes_to_excel(
+            utils.with_coverage_notes(dataframes, [
+                ('Recent Deployments', 'A sample, not a full history: the 30 most recent deployments per region (newest first). Older deployments are not collected. Applications and deployment groups are collected in full.'),
+            ]),
+            filename,
+        )
 
         # Log summary
     elif not failed_regions:

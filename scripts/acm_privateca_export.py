@@ -169,10 +169,12 @@ def _scan_private_cas_region(region: str) -> list[dict[str, Any]]:
 
             # Get tags (best-effort — no policy/tags is normal, don't fail the row)
             try:
-                tags_response = acmpca_client.list_tags(
-                    CertificateAuthorityArn=ca_arn
-                )
-                tags = tags_response.get('Tags', [])
+                tags = [
+                    t for page in utils.iter_pages(
+                        acmpca_client, 'list_tags', CertificateAuthorityArn=ca_arn
+                    )
+                    for t in page.get('Tags', [])
+                ]
                 if tags:
                     row['Tags'] = ', '.join(
                         f"{tag.get('Key')}={tag.get('Value')}" for tag in tags

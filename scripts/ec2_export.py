@@ -705,8 +705,12 @@ def get_instance_data(region, instance_filter=None):
         for i in range(0, len(unknown_types), 100):
             chunk = unknown_types[i:i + 100]
             try:
-                resp = ec2.describe_instance_types(InstanceTypes=chunk)
-                for it in resp.get('InstanceTypes', []):
+                for it in (
+                    e for page in utils.iter_pages(
+                        ec2, 'describe_instance_types', InstanceTypes=chunk
+                    )
+                    for e in page.get('InstanceTypes', [])
+                ):
                     instance_types_map[it['InstanceType']] = {
                         'memory_mib': it.get('MemoryInfo', {}).get('SizeInMiB', 'N/A'),
                         'vcpu': it.get('VCpuInfo', {}).get('DefaultVCpus', 'N/A'),

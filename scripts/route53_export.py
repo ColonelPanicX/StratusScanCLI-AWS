@@ -105,8 +105,12 @@ def _build_hosted_zone_row(route53, zone: dict[str, Any]) -> dict[str, Any]:
     # Get query logging config
     query_logging = 'Disabled'
     try:
-        query_configs = route53.list_query_logging_configs(HostedZoneId=zone_id)
-        configs = query_configs.get('QueryLoggingConfigs', [])
+        configs = [
+            c for page in utils.iter_pages(
+                route53, 'list_query_logging_configs', HostedZoneId=zone_id
+            )
+            for c in page.get('QueryLoggingConfigs', [])
+        ]
         if configs:
             query_logging = f"Enabled ({len(configs)} configs)"
     except Exception:
@@ -435,10 +439,13 @@ def collect_resolver_endpoints(regions: list[str]) -> list[dict[str, Any]]:
 
                     # Get IP address details
                     try:
-                        ip_response = resolver.list_resolver_endpoint_ip_addresses(
-                            ResolverEndpointId=endpoint_id
-                        )
-                        ip_addresses = ip_response.get('IpAddresses', [])
+                        ip_addresses = [
+                            ip for page in utils.iter_pages(
+                                resolver, 'list_resolver_endpoint_ip_addresses',
+                                ResolverEndpointId=endpoint_id,
+                            )
+                            for ip in page.get('IpAddresses', [])
+                        ]
                         ip_list = [f"{ip.get('Ip', '')} ({ip.get('SubnetId', '')})" for ip in ip_addresses]
                         ip_details = ', '.join(ip_list) if ip_list else 'N/A'
                     except Exception:
@@ -517,10 +524,13 @@ def collect_resolver_rules(regions: list[str]) -> list[dict[str, Any]]:
 
                     # Get VPC associations
                     try:
-                        assoc_response = resolver.list_resolver_rule_associations(
-                            Filters=[{'Name': 'ResolverRuleId', 'Values': [rule_id]}]
-                        )
-                        associations = assoc_response.get('ResolverRuleAssociations', [])
+                        associations = [
+                            a for page in utils.iter_pages(
+                                resolver, 'list_resolver_rule_associations',
+                                Filters=[{'Name': 'ResolverRuleId', 'Values': [rule_id]}],
+                            )
+                            for a in page.get('ResolverRuleAssociations', [])
+                        ]
                         vpc_ids = [assoc.get('VPCId', '') for assoc in associations]
                         associated_vpcs = ', '.join(vpc_ids) if vpc_ids else 'N/A'
                     except Exception:

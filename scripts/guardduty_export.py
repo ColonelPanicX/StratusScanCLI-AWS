@@ -154,8 +154,10 @@ def collect_detectors_from_region(region: str) -> list[dict[str, Any]]:
     gd_client = utils.get_boto3_client('guardduty', region_name=region)
 
     # List detectors
-    detector_response = gd_client.list_detectors()
-    detector_ids = detector_response.get('DetectorIds', [])
+    detector_ids = [
+        d for page in utils.iter_pages(gd_client, 'list_detectors')
+        for d in page.get('DetectorIds', [])
+    ]
 
     if not detector_ids:
         utils.log_info(f"No GuardDuty detector found in {region}")
@@ -234,8 +236,10 @@ def collect_findings_from_region(region: str) -> list[dict[str, Any]]:
         gd_client = utils.get_boto3_client('guardduty', region_name=region)
 
         # Get detectors first
-        detector_response = gd_client.list_detectors()
-        detector_ids = detector_response.get('DetectorIds', [])
+        detector_ids = [
+            d for page in utils.iter_pages(gd_client, 'list_detectors')
+            for d in page.get('DetectorIds', [])
+        ]
 
         for detector_id in detector_ids:
             try:
@@ -382,8 +386,10 @@ def collect_threat_intel_sets_from_region(region: str) -> list[dict[str, Any]]:
     gd_client = utils.get_boto3_client('guardduty', region_name=region)
 
     # Get detectors first
-    detector_response = gd_client.list_detectors()
-    detector_ids = detector_response.get('DetectorIds', [])
+    detector_ids = [
+        d for page in utils.iter_pages(gd_client, 'list_detectors')
+        for d in page.get('DetectorIds', [])
+    ]
 
     for detector_id in detector_ids:
         try:
@@ -479,8 +485,10 @@ def collect_ip_sets_from_region(region: str) -> list[dict[str, Any]]:
     gd_client = utils.get_boto3_client('guardduty', region_name=region)
 
     # Get detectors first
-    detector_response = gd_client.list_detectors()
-    detector_ids = detector_response.get('DetectorIds', [])
+    detector_ids = [
+        d for page in utils.iter_pages(gd_client, 'list_detectors')
+        for d in page.get('DetectorIds', [])
+    ]
 
     for detector_id in detector_ids:
         try:

@@ -814,7 +814,13 @@ def main():
         filename = utils.create_export_filename(account_name, 'sagemaker', region_suffix)
 
         utils.log_info(f"Exporting to {filename}...")
-        utils.save_multiple_dataframes_to_excel(dataframes, filename)
+        utils.save_multiple_dataframes_to_excel(
+            utils.with_coverage_notes(dataframes, [
+                ('Training Jobs', 'A sample, not a full history: the 50 most recent training jobs per region (by creation time, newest first). Older jobs are not collected.'),
+                ('Processing Jobs', 'A sample, not a full history: the 30 most recent processing jobs per region (by creation time, newest first). Older jobs are not collected.'),
+            ]),
+            filename,
+        )
 
         # Log summary
     else:

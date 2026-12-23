@@ -248,13 +248,15 @@ def collect_budget_notifications(account_id: str, budget_names: list[str]) -> li
 
                     # Get subscribers for this notification
                     try:
-                        subscribers_response = budgets_client.describe_subscribers_for_notification(
-                            AccountId=account_id,
-                            BudgetName=budget_name,
-                            Notification=notification
-                        )
-
-                        subscribers = subscribers_response.get('Subscribers', [])
+                        subscribers = [
+                            s for page in utils.iter_pages(
+                                budgets_client, 'describe_subscribers_for_notification',
+                                AccountId=account_id,
+                                BudgetName=budget_name,
+                                Notification=notification,
+                            )
+                            for s in page.get('Subscribers', [])
+                        ]
                         subscriber_list = []
 
                         for subscriber in subscribers:

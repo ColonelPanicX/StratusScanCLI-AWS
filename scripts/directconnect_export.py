@@ -364,8 +364,10 @@ def collect_directconnect_gateways(regions: list[str]) -> list[dict[str, Any]]:
         dx = utils.get_boto3_client('directconnect', region_name=primary_region)
 
         # Get Direct Connect Gateways
-        response = dx.describe_direct_connect_gateways()
-        gateways = response.get('directConnectGateways', [])
+        gateways = [
+            g for page in utils.iter_pages(dx, 'describe_direct_connect_gateways')
+            for g in page.get('directConnectGateways', [])
+        ]
 
         print(f"  Found {len(gateways)} Direct Connect Gateways")
 
@@ -419,19 +421,23 @@ def collect_virtual_gateway_associations(regions: list[str]) -> list[dict[str, A
         dx = utils.get_boto3_client('directconnect', region_name=primary_region)
 
         # First get all Direct Connect Gateways
-        response = dx.describe_direct_connect_gateways()
-        gateways = response.get('directConnectGateways', [])
+        gateways = [
+            g for page in utils.iter_pages(dx, 'describe_direct_connect_gateways')
+            for g in page.get('directConnectGateways', [])
+        ]
 
         for gw in gateways:
             gw_id = gw.get('directConnectGatewayId', 'N/A')
 
             try:
                 # Get associations for this gateway
-                assoc_response = dx.describe_direct_connect_gateway_associations(
-                    directConnectGatewayId=gw_id
-                )
-
-                associations = assoc_response.get('directConnectGatewayAssociations', [])
+                associations = [
+                    a for page in utils.iter_pages(
+                        dx, 'describe_direct_connect_gateway_associations',
+                        directConnectGatewayId=gw_id,
+                    )
+                    for a in page.get('directConnectGatewayAssociations', [])
+                ]
 
                 for assoc in associations:
                     # Filter for VGW associations (not TGW)
@@ -489,19 +495,23 @@ def collect_transit_gateway_associations(regions: list[str]) -> list[dict[str, A
         dx = utils.get_boto3_client('directconnect', region_name=primary_region)
 
         # First get all Direct Connect Gateways
-        response = dx.describe_direct_connect_gateways()
-        gateways = response.get('directConnectGateways', [])
+        gateways = [
+            g for page in utils.iter_pages(dx, 'describe_direct_connect_gateways')
+            for g in page.get('directConnectGateways', [])
+        ]
 
         for gw in gateways:
             gw_id = gw.get('directConnectGatewayId', 'N/A')
 
             try:
                 # Get associations for this gateway
-                assoc_response = dx.describe_direct_connect_gateway_associations(
-                    directConnectGatewayId=gw_id
-                )
-
-                associations = assoc_response.get('directConnectGatewayAssociations', [])
+                associations = [
+                    a for page in utils.iter_pages(
+                        dx, 'describe_direct_connect_gateway_associations',
+                        directConnectGatewayId=gw_id,
+                    )
+                    for a in page.get('directConnectGatewayAssociations', [])
+                ]
 
                 for assoc in associations:
                     # Filter for TGW associations

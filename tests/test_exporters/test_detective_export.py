@@ -32,7 +32,25 @@ def fake_aws_credentials(monkeypatch):
     monkeypatch.setenv("AWS_DEFAULT_REGION", REGION)
 
 
-class _FakeGraphsClient:
+class _PagedFake:
+    """Mixin: ``utils.iter_pages`` asks ``can_paginate`` and then pages through
+    ``get_paginator``; route that to the fake's own direct method so each fake
+    keeps returning (or raising) exactly what it did before #330."""
+
+    def can_paginate(self, operation):
+        return True
+
+    def get_paginator(self, operation):
+        owner = self
+
+        class _Paginator:
+            def paginate(self, **kwargs):
+                yield getattr(owner, operation)(**kwargs)
+
+        return _Paginator()
+
+
+class _FakeGraphsClient(_PagedFake):
     """Fake Detective client returning two graphs, one of which is malformed."""
 
     def list_graphs(self):
@@ -50,7 +68,7 @@ class _FakeGraphsClient:
         return {"Tags": {}}
 
 
-class _FakeEmptyGraphsClient:
+class _FakeEmptyGraphsClient(_PagedFake):
     """Fake Detective client with no graphs (Detective not enabled)."""
 
     def list_graphs(self):

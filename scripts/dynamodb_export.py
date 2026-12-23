@@ -164,8 +164,10 @@ def _build_table_row(client, table: dict, region: str) -> dict[str, Any]:
     # Tags (best-effort enrichment; a failure here should not discard the
     # whole table row)
     try:
-        tags_response = client.list_tags_of_resource(ResourceArn=table_arn)
-        tags = tags_response.get('Tags', [])
+        tags = [
+            t for page in utils.iter_pages(client, 'list_tags_of_resource', ResourceArn=table_arn)
+            for t in page.get('Tags', [])
+        ]
         tags_str = ', '.join([f"{t.get('Key', '')}={t.get('Value', '')}" for t in tags]) if tags else 'None'
     except Exception:
         tags_str = 'Error retrieving'

@@ -225,7 +225,7 @@ def _run_export(account_id: str, account_name: str) -> None:
 
     if account_events:
         utils.log_info("Collecting event details and affected entities...")
-        for idx, event in enumerate(account_events[:50], 1):  # Limit to first 50 for performance
+        for idx, event in enumerate(account_events, 1):
             event_arn = event['EventArn']
 
             # Get details
@@ -237,7 +237,7 @@ def _run_export(account_id: str, account_name: str) -> None:
             affected_entities.extend(entities)
 
             if idx % 10 == 0:
-                utils.log_info(f"  Processed {idx}/{min(len(account_events), 50)} events...")
+                utils.log_info(f"  Processed {idx}/{len(account_events)} events...")
 
     # Collect organizational events
     utils.log_info("Attempting to collect organizational health events...")
@@ -270,6 +270,7 @@ def _run_export(account_id: str, account_name: str) -> None:
     summary_data.append({'Metric': 'Total Organizational Events', 'Value': len(org_events)})
     summary_data.append({'Metric': 'Total Affected Entities', 'Value': len(affected_entities)})
     summary_data.append({'Metric': 'Time Range', 'Value': time_desc})
+    summary_data.append({'Metric': 'Event Detail Coverage', 'Value': f'{len(event_details)} of {len(account_events)} account events'})
 
     if not df_account_events.empty:
         open_events = len(df_account_events[df_account_events['StatusCode'] == 'open'])
@@ -312,7 +313,14 @@ def _run_export(account_id: str, account_name: str) -> None:
         'Organizational Events': df_org_events,
     }
 
-    utils.save_multiple_dataframes_to_excel(sheets, filename)
+    utils.save_multiple_dataframes_to_excel(
+        utils.with_coverage_notes(sheets, [
+            ('Time Range', f'Events whose start time falls in the {time_desc}; older events are not collected.'),
+            ('Event details and affected entities', 'Collected for every account event in the range; no cap.'),
+            ('Organizational Events', 'Collected only when the account can call the organization-level Health APIs; see the log for the reason when this sheet is empty.'),
+        ]),
+        filename,
+    )
 
     # Log summary
     utils.log_info(f"  Account Events: {len(account_events)}")

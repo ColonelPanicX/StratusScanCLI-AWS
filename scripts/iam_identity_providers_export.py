@@ -84,8 +84,12 @@ def _build_saml_row(iam_client, provider: dict[str, Any]) -> dict[str, Any]:
     # Get tags for this provider (enrichment — degrades gracefully)
     tags_str = 'N/A'
     try:
-        tags_response = iam_client.list_saml_provider_tags(SAMLProviderArn=provider_arn)
-        tags = tags_response.get('Tags', [])
+        tags = [
+            t for page in utils.iter_pages(
+                iam_client, 'list_saml_provider_tags', SAMLProviderArn=provider_arn
+            )
+            for t in page.get('Tags', [])
+        ]
         if tags:
             tags_str = ', '.join([f"{tag.get('Key')}={tag.get('Value')}" for tag in tags])
     except Exception:
@@ -203,10 +207,13 @@ def _build_oidc_row(iam_client, provider: dict[str, Any]) -> dict[str, Any]:
     # Get tags for this provider (enrichment — degrades gracefully)
     tags_str = 'N/A'
     try:
-        tags_response = iam_client.list_open_id_connect_provider_tags(
-            OpenIDConnectProviderArn=provider_arn
-        )
-        tags = tags_response.get('Tags', [])
+        tags = [
+            t for page in utils.iter_pages(
+                iam_client, 'list_open_id_connect_provider_tags',
+                OpenIDConnectProviderArn=provider_arn,
+            )
+            for t in page.get('Tags', [])
+        ]
         if tags:
             tags_str = ', '.join([f"{tag.get('Key')}={tag.get('Value')}" for tag in tags])
     except Exception:

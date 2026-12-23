@@ -282,12 +282,13 @@ def scan_secret_versions_in_region(region: str) -> list[dict[str, Any]]:
 
                 try:
                     # List versions for this secret
-                    version_response = secrets_client.list_secret_version_ids(
-                        SecretId=secret_arn,
-                        MaxResults=100
-                    )
-
-                    versions = version_response.get('Versions', [])
+                    versions = [
+                        v for page in utils.iter_pages(
+                            secrets_client, 'list_secret_version_ids',
+                            SecretId=secret_arn, MaxResults=100,
+                        )
+                        for v in page.get('Versions', [])
+                    ]
 
                     for version in versions:
                         version_id = version.get('VersionId', '')

@@ -501,10 +501,13 @@ def _build_pack_row(pack: dict, region: str, config_client: Any) -> dict[str, An
     # Get compliance status
     compliance_status = 'UNKNOWN'
     try:
-        compliance_response = config_client.describe_conformance_pack_compliance(
-            ConformancePackName=pack_name
-        )
-        rules_compliance = compliance_response.get('ConformancePackRuleComplianceList', [])
+        rules_compliance = [
+            r for page in utils.iter_pages(
+                config_client, 'describe_conformance_pack_compliance',
+                ConformancePackName=pack_name,
+            )
+            for r in page.get('ConformancePackRuleComplianceList', [])
+        ]
 
         compliant = sum(1 for r in rules_compliance if r.get('ComplianceType') == 'COMPLIANT')
         non_compliant = sum(1 for r in rules_compliance if r.get('ComplianceType') == 'NON_COMPLIANT')

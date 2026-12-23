@@ -252,18 +252,20 @@ def _scan_patch_compliance_region(region: str) -> list[dict[str, Any]]:
 
         try:
             # Get patch compliance for this instance
-            compliance_response = ssm_client.list_compliance_items(
-                ResourceIds=[instance_id],
-                Filters=[
-                    {
-                        'Key': 'ComplianceType',
-                        'Values': ['Patch'],
-                        'Type': 'EQUAL'
-                    }
-                ]
-            )
-
-            compliance_items = compliance_response.get('ComplianceItems', [])
+            compliance_items = [
+                ci for page in utils.iter_pages(
+                    ssm_client, 'list_compliance_items',
+                    ResourceIds=[instance_id],
+                    Filters=[
+                        {
+                            'Key': 'ComplianceType',
+                            'Values': ['Patch'],
+                            'Type': 'EQUAL'
+                        }
+                    ],
+                )
+                for ci in page.get('ComplianceItems', [])
+            ]
 
             for item in compliance_items:
                 try:

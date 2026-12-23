@@ -77,8 +77,9 @@ def _scan_graphs_region(region: str) -> list[dict[str, Any]]:
 
     client = utils.get_boto3_client('detective', region_name=region)
 
-    response = client.list_graphs()
-    graphs = response.get('GraphList', [])
+    graphs = [
+        g for page in utils.iter_pages(client, 'list_graphs') for g in page.get('GraphList', [])
+    ]
 
     if not graphs:
         utils.log_info(f"No Detective graphs found in {region}")
@@ -109,8 +110,10 @@ def _build_graph_row(graph: dict, region: str, client) -> dict[str, Any]:
     # Get member count by listing members (enrichment — degrades gracefully)
     member_count = 0
     try:
-        members_response = client.list_members(GraphArn=graph_arn)
-        member_count = len(members_response.get('MemberDetails', []))
+        member_count = sum(
+            len(page.get('MemberDetails', []))
+            for page in utils.iter_pages(client, 'list_members', GraphArn=graph_arn)
+        )
     except Exception as e:
         utils.log_debug(f"Could not get member count for graph {graph_arn}: {e}")
 
@@ -194,8 +197,10 @@ def collect_invitations(region: str) -> list[dict[str, Any]]:
 
     try:
         # List invitations
-        response = client.list_invitations()
-        invitations = response.get('Invitations', [])
+        invitations = [
+            i for page in utils.iter_pages(client, 'list_invitations')
+            for i in page.get('Invitations', [])
+        ]
 
         if not invitations:
             utils.log_info(f"No pending Detective invitations in {region}")

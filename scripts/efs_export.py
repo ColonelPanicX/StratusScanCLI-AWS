@@ -257,8 +257,12 @@ def scan_mount_targets_in_region(region: str) -> list[dict[str, Any]]:
 
                 try:
                     # Get mount targets for this file system
-                    mt_response = efs_client.describe_mount_targets(FileSystemId=file_system_id)
-                    mount_targets = mt_response.get('MountTargets', [])
+                    mount_targets = [
+                        m for page in utils.iter_pages(
+                            efs_client, 'describe_mount_targets', FileSystemId=file_system_id
+                        )
+                        for m in page.get('MountTargets', [])
+                    ]
 
                     for mt in mount_targets:
                         mount_target_id = mt.get('MountTargetId', '')

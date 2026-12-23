@@ -153,7 +153,9 @@ def collect_organizational_units():
     org_client = utils.get_boto3_client('organizations')
 
     # Get root first
-    roots = org_client.list_roots().get('Roots', [])
+    roots = [
+        r for page in utils.iter_pages(org_client, 'list_roots') for r in page.get('Roots', [])
+    ]
     if not roots:
         utils.log_error("No organization root found")
         return []
@@ -401,8 +403,10 @@ def get_account_parent(org_client, account_id):
         dict: Parent information
     """
     try:
-        response = org_client.list_parents(ChildId=account_id)
-        parents = response.get('Parents', [])
+        parents = [
+            p for page in utils.iter_pages(org_client, 'list_parents', ChildId=account_id)
+            for p in page.get('Parents', [])
+        ]
 
         if not parents:
             return {

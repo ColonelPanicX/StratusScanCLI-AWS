@@ -254,7 +254,7 @@ def collect_classification_jobs(regions: list[str]) -> list[dict[str, Any]]:
 
 @utils.aws_error_handler("Collecting Macie findings from region", default_return=[])
 def collect_findings_from_region(region: str) -> list[dict[str, Any]]:
-    """Collect Macie finding information from a single AWS region (recent findings only)."""
+    """Collect Macie finding information from a single AWS region (every finding, all pages)."""
     if not utils.is_aws_region(region):
         return []
 
@@ -262,14 +262,20 @@ def collect_findings_from_region(region: str) -> list[dict[str, Any]]:
     macie_client = utils.get_boto3_client('macie2', region_name=region)
 
     try:
-        # List findings (limit to most recent)
-        findings_response = macie_client.list_findings(maxResults=50)
-        finding_ids = findings_response.get('findingIds', [])
+        # List every finding ID (all pages), then fetch details; GetFindings
+        # accepts at most 50 IDs per call (botocore service model, #330).
+        finding_ids = [
+            fid for page in utils.iter_pages(macie_client, 'list_findings')
+            for fid in page.get('findingIds', [])
+        ]
 
         if finding_ids:
-            # Get finding details
-            findings_details = macie_client.get_findings(findingIds=finding_ids)
-            findings = findings_details.get('findings', [])
+            findings = []
+            for start in range(0, len(finding_ids), 50):
+                findings_details = macie_client.get_findings(
+                    findingIds=finding_ids[start:start + 50]
+                )
+                findings.extend(findings_details.get('findings', []))
 
             for finding in findings:
                 finding_id = finding.get('id', 'N/A')
@@ -529,9 +535,9 @@ def generate_summary(status: list[dict[str, Any]],
     })
 
     summary.append({
-        'Metric': 'Total Findings (Recent)',
+        'Metric': 'Total Findings',
         'Count': len(findings),
-        'Details': "Last 50 findings per region"
+        'Details': "Every finding Macie returned, all pages, no cap"
     })
 
     summary.append({
@@ -638,7 +644,12 @@ def _run_export(account_id: str, account_name: str, regions: list[str]) -> None:
         'Summary': summary_df
     }
 
-    utils.save_multiple_dataframes_to_excel(dataframes, filename)
+    utils.save_multiple_dataframes_to_excel(
+        utils.with_coverage_notes(dataframes, [
+            ('Findings', 'Every finding the list API returns in each region is collected (all pages, details fetched 50 at a time); there is no cap.'),
+        ]),
+        filename,
+    )
 
     # If ANY region failed the Macie status scope collection, make it loud:
     # write a marker and exit non-zero, even though the Summary sheet always

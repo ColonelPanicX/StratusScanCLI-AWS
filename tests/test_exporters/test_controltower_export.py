@@ -81,6 +81,24 @@ def _client_error(code, operation, message="boom"):
     return botocore.exceptions.ClientError({"Error": {"Code": code, "Message": message}}, operation)
 
 
+def _route_pages(client, *operations):
+    """``utils.iter_pages`` pages through ``get_paginator``; route the named
+    operations back to the stubbed direct call so a stub's return value or
+    raised error still reaches the exporter (#330). Other operations keep any
+    paginator the test already set."""
+    client.can_paginate.return_value = True
+
+    def get_paginator(operation):
+        if operation not in operations:
+            # A test may replace get_paginator.return_value after calling this.
+            return client.get_paginator.return_value
+        paginator = MagicMock()
+        paginator.paginate.side_effect = lambda **kw: iter([getattr(client, operation)(**kw)])
+        return paginator
+
+    client.get_paginator.side_effect = get_paginator
+
+
 class TestCollectLandingZone:
     """
     collect_landing_zone() is the PRIMARY, account-scope collector that also
@@ -92,6 +110,7 @@ class TestCollectLandingZone:
 
     def test_no_landing_zones_returns_empty_dict_gracefully(self, monkeypatch):
         client = MagicMock()
+        _route_pages(client, 'list_landing_zones')
         client.list_landing_zones.return_value = {"landingZones": []}
         monkeypatch.setattr(controltower_export.utils, "get_boto3_client", lambda *a, **kw: client)
 
@@ -99,6 +118,7 @@ class TestCollectLandingZone:
 
     def test_access_denied_returns_empty_dict_gracefully(self, monkeypatch):
         client = MagicMock()
+        _route_pages(client, 'list_landing_zones')
         client.list_landing_zones.side_effect = _client_error(
             "AccessDeniedException", "ListLandingZones"
         )
@@ -108,6 +128,7 @@ class TestCollectLandingZone:
 
     def test_resource_not_found_returns_empty_dict_gracefully(self, monkeypatch):
         client = MagicMock()
+        _route_pages(client, 'list_landing_zones')
         client.list_landing_zones.side_effect = _client_error(
             "ResourceNotFoundException", "ListLandingZones"
         )
@@ -117,6 +138,7 @@ class TestCollectLandingZone:
 
     def test_landing_zone_details_collected_successfully(self, monkeypatch):
         client = MagicMock()
+        _route_pages(client, 'list_landing_zones')
         client.list_landing_zones.return_value = {
             "landingZones": [{"arn": "arn:aws:controltower::123456789012:landingzone/LZ1"}]
         }
@@ -142,6 +164,7 @@ class TestCollectOrganizationalUnits:
 
     def test_org_not_in_use_returns_empty_list_gracefully(self, monkeypatch):
         client = MagicMock()
+        _route_pages(client, 'list_roots')
         client.list_roots.side_effect = _client_error(
             "AWSOrganizationsNotInUseException", "ListRoots"
         )
@@ -151,6 +174,7 @@ class TestCollectOrganizationalUnits:
 
     def test_access_denied_returns_empty_list_gracefully(self, monkeypatch):
         client = MagicMock()
+        _route_pages(client, 'list_roots')
         client.list_roots.side_effect = _client_error("AccessDeniedException", "ListRoots")
         monkeypatch.setattr(controltower_export.utils, "get_boto3_client", lambda *a, **kw: client)
 
@@ -184,6 +208,7 @@ class TestSilentCollectionFailureRegression:
         """One OU entry that fails to process must not discard its sibling
         or abort the whole recursive branch."""
         client = MagicMock()
+        _route_pages(client, 'list_roots')
         client.list_roots.return_value = {
             "Roots": [
                 {"Id": "r-root", "Arn": "arn:aws:organizations::123456789012:root/o-abc/r-root", "Name": "Root"}
@@ -291,6 +316,7 @@ class TestSilentCollectionFailureRegression:
         """A real Control Tower API error must propagate, not collapse into
         'not set up'."""
         client = MagicMock()
+        _route_pages(client, 'list_landing_zones')
         client.list_landing_zones.side_effect = _client_error(
             "InternalErrorException", "ListLandingZones"
         )
@@ -303,6 +329,7 @@ class TestSilentCollectionFailureRegression:
         """A landing zone genuinely exists (list succeeded) but fetching its
         details fails -- a real failure, not 'not set up'."""
         client = MagicMock()
+        _route_pages(client, 'list_landing_zones')
         client.list_landing_zones.return_value = {
             "landingZones": [{"arn": "arn:aws:controltower::123456789012:landingzone/LZ1"}]
         }
@@ -316,6 +343,7 @@ class TestSilentCollectionFailureRegression:
 
     def test_collect_organizational_units_raises_on_real_api_error_not_swallowed(self, monkeypatch):
         client = MagicMock()
+        _route_pages(client, 'list_roots')
         client.list_roots.side_effect = _client_error("InternalErrorException", "ListRoots")
         monkeypatch.setattr(controltower_export.utils, "get_boto3_client", lambda *a, **kw: client)
 

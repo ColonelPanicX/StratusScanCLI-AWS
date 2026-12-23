@@ -180,8 +180,9 @@ def collect_trails_from_region(region: str) -> list[dict[str, Any]]:
     ct_client = utils.get_boto3_client('cloudtrail', region_name=region)
 
     # List trails
-    trails_response = ct_client.list_trails()
-    trails = trails_response.get('Trails', [])
+    trails = [
+        t for page in utils.iter_pages(ct_client, 'list_trails') for t in page.get('Trails', [])
+    ]
 
     for trail_summary in trails:
         trail_name = trail_summary.get('Name', '')
@@ -262,8 +263,9 @@ def collect_event_selectors_from_region(region: str) -> list[dict[str, Any]]:
     ct_client = utils.get_boto3_client('cloudtrail', region_name=region)
 
     # List trails
-    trails_response = ct_client.list_trails()
-    trails = trails_response.get('Trails', [])
+    trails = [
+        t for page in utils.iter_pages(ct_client, 'list_trails') for t in page.get('Trails', [])
+    ]
 
     for trail_summary in trails:
         trail_arn = trail_summary.get('TrailARN', '')
@@ -392,8 +394,9 @@ def collect_insight_selectors_from_region(region: str) -> list[dict[str, Any]]:
     ct_client = utils.get_boto3_client('cloudtrail', region_name=region)
 
     # List trails
-    trails_response = ct_client.list_trails()
-    trails = trails_response.get('Trails', [])
+    trails = [
+        t for page in utils.iter_pages(ct_client, 'list_trails') for t in page.get('Trails', [])
+    ]
 
     for trail_summary in trails:
         trail_arn = trail_summary.get('TrailARN', '')

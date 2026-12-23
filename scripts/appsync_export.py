@@ -263,18 +263,26 @@ def collect_resolvers(regions: list[str], apis: list[dict[str, Any]]) -> list[di
 
             try:
                 # Get list of types first
-                types_response = appsync_client.list_types(apiId=api_id, format='SDL')
-                type_definitions = types_response.get('types', [])
+                type_definitions = [
+                    t for page in utils.iter_pages(
+                        appsync_client, 'list_types', apiId=api_id, format='SDL'
+                    )
+                    for t in page.get('types', [])
+                ]
 
-                resolver_count = 0
                 for type_def in type_definitions:
                     type_name = type_def.get('name', '')
 
                     # Only get resolvers for Query and Mutation types (to limit volume)
                     if type_name in ['Query', 'Mutation']:
                         try:
-                            resolvers_response = appsync_client.list_resolvers(apiId=api_id, typeName=type_name)
-                            resolvers = resolvers_response.get('resolvers', [])
+                            resolvers = [
+                                r for page in utils.iter_pages(
+                                    appsync_client, 'list_resolvers',
+                                    apiId=api_id, typeName=type_name,
+                                )
+                                for r in page.get('resolvers', [])
+                            ]
 
                             for resolver in resolvers:
                                 field_name = resolver.get('fieldName', 'N/A')
@@ -306,16 +314,11 @@ def collect_resolvers(regions: list[str], apis: list[dict[str, Any]]) -> list[di
                                     'Caching TTL': caching_ttl,
                                 })
 
-                                resolver_count += 1
-                                if resolver_count >= 50:  # Limit to 50 resolvers per API
-                                    break
 
                         except Exception as e:
                             utils.log_warning(f"Could not get resolvers for type {type_name}: {str(e)}")
                             continue
 
-                    if resolver_count >= 50:
-                        break
 
             except Exception as e:
                 utils.log_warning(f"Could not get resolvers for API {api_name}: {str(e)}")
@@ -541,7 +544,12 @@ def _run_export(account_id: str, account_name: str, regions: list[str]) -> None:
         'Summary': summary_df
     }
 
-    utils.save_multiple_dataframes_to_excel(dataframes, filename)
+    utils.save_multiple_dataframes_to_excel(
+        utils.with_coverage_notes(dataframes, [
+            ('Resolvers', 'Resolvers on the Query and Mutation types only, every page read with no per-API cap; resolvers on Subscription and other types are not collected.'),
+        ]),
+        filename,
+    )
 
     # If ANY region failed the primary GraphQL APIs scope collection, make it
     # loud: write a marker and exit non-zero, even though a workbook (with its

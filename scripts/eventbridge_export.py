@@ -218,8 +218,14 @@ def _scan_rule_targets_region(region: str) -> list[dict[str, Any]]:
                     for rule in rules_page.get('Rules', []):
                         rule_name = rule.get('Name', '')
                         try:
-                            targets_response = events_client.list_targets_by_rule(Rule=rule_name, EventBusName=bus_name)
-                            for target in targets_response.get('Targets', []):
+                            rule_targets = [
+                                t for tpage in utils.iter_pages(
+                                    events_client, 'list_targets_by_rule',
+                                    Rule=rule_name, EventBusName=bus_name,
+                                )
+                                for t in tpage.get('Targets', [])
+                            ]
+                            for target in rule_targets:
                                 target_arn = target.get('Arn', 'N/A')
 
                                 # Determine target type from ARN

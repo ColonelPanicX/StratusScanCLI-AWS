@@ -606,15 +606,13 @@ def collect_vpc_subnet_data_for_region(region):
         # Get all subnets for this VPC. A describe_subnets failure for one
         # VPC must not sink the whole region.
         try:
-            subnet_response = ec2_client.describe_subnets(
-                Filters=[
-                    {
-                        'Name': 'vpc-id',
-                        'Values': [vpc_id]
-                    }
-                ]
-            )
-            subnets = subnet_response.get('Subnets', [])
+            subnets = [
+                sn for page in utils.iter_pages(
+                    ec2_client, 'describe_subnets',
+                    Filters=[{'Name': 'vpc-id', 'Values': [vpc_id]}],
+                )
+                for sn in page.get('Subnets', [])
+            ]
         except Exception as e:
             skipped_vpcs += 1
             utils.log_error(f"Skipping subnet collection for VPC '{vpc_id}' in {region} due to a processing error", e)
@@ -795,8 +793,10 @@ def collect_nat_gateway_data_for_region(region):
     ec2_client = utils.get_boto3_client('ec2', region_name=region)
 
     # Get NAT Gateways in the region
-    nat_gw_response = ec2_client.describe_nat_gateways()
-    nat_gws = nat_gw_response.get('NatGateways', [])
+    nat_gws = [
+        g for page in utils.iter_pages(ec2_client, 'describe_nat_gateways')
+        for g in page.get('NatGateways', [])
+    ]
     utils.log_info(f"  Found {len(nat_gws)} NAT Gateways")
 
     # Process each NAT Gateway. One malformed gateway must not sink the region.
@@ -942,8 +942,10 @@ def collect_vpc_peering_data_for_region(region):
     ec2_client = utils.get_boto3_client('ec2', region_name=region)
 
     # Get VPC Peering Connections in the region
-    peering_response = ec2_client.describe_vpc_peering_connections()
-    peerings = peering_response.get('VpcPeeringConnections', [])
+    peerings = [
+        pc for page in utils.iter_pages(ec2_client, 'describe_vpc_peering_connections')
+        for pc in page.get('VpcPeeringConnections', [])
+    ]
     utils.log_info(f"  Found {len(peerings)} VPC Peering Connections")
 
     # Process each VPC Peering Connection. One malformed entry must not sink the region.

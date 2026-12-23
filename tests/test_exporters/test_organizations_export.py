@@ -111,7 +111,16 @@ def _fake_org_client(roots=None, ou_pages=None, account_pages=None, policy_pages
     targets_paginator = MagicMock()
     targets_paginator.paginate.return_value = [{"Targets": []}]
 
+    # list_roots / list_parents go through utils.iter_pages, which uses the
+    # paginator whenever can_paginate() is true (#330).
+    roots_paginator = MagicMock()
+    roots_paginator.paginate.return_value = [{"Roots": root_entries}]
+    parents_paginator = MagicMock()
+    parents_paginator.paginate.return_value = [{"Parents": []}]
+
     paginators = {
+        "list_roots": roots_paginator,
+        "list_parents": parents_paginator,
         "list_organizational_units_for_parent": ou_paginator,
         "list_accounts": accounts_paginator,
         "list_policies": policies_paginator,
@@ -252,9 +261,13 @@ class TestSilentCollectionFailureRegression:
         """A real Organizations API error while listing the root must
         propagate, not collapse to an empty list."""
         client = MagicMock()
-        client.list_roots.side_effect = botocore.exceptions.ClientError(
+        roots_paginator = MagicMock()
+        roots_paginator.paginate.side_effect = botocore.exceptions.ClientError(
             {"Error": {"Code": "InternalErrorException", "Message": "Something broke"}},
             "ListRoots",
+        )
+        client.get_paginator.side_effect = (
+            lambda op: roots_paginator if op == "list_roots" else MagicMock()
         )
         monkeypatch.setattr(organizations_export.utils, "get_boto3_client", lambda *a, **kw: client)
 

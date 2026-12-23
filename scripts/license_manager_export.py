@@ -325,11 +325,11 @@ def _run_export(account_id: str, account_name: str, regions: list) -> None:
     for idx, region in enumerate(regions, 1):
         utils.log_info(f"[{idx}/{len(regions)}] Processing region: {region}")
 
-        # Collect usage for the first 10 configurations found in this region
+        # Collect usage for every configuration found in this region
         # (enrichment — degrades gracefully; failures here do not fail the
         # whole export).
         region_configs = [c for c in all_configs if c.get('Region') == region]
-        for config in region_configs[:10]:
+        for config in region_configs:
             config_arn = config['LicenseConfigurationArn']
             usage = collect_license_usage(region, config_arn)
             all_usage.extend(usage)

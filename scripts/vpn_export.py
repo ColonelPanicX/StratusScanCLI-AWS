@@ -610,10 +610,13 @@ def scan_client_vpn_authorization_rules_in_region(region: str) -> list[dict[str,
 
             # Get authorization rules for this endpoint
             try:
-                rules_response = ec2.describe_client_vpn_authorization_rules(
-                    ClientVpnEndpointId=endpoint_id
-                )
-                rule_list = rules_response.get('AuthorizationRules', [])
+                rule_list = [
+                    r for page in utils.iter_pages(
+                        ec2, 'describe_client_vpn_authorization_rules',
+                        ClientVpnEndpointId=endpoint_id,
+                    )
+                    for r in page.get('AuthorizationRules', [])
+                ]
 
                 for rule in rule_list:
                     target_network_cidr = rule.get('DestinationCidr', '')

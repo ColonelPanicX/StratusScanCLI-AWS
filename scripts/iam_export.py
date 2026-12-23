@@ -258,8 +258,10 @@ def get_access_key_info(iam_client, username):
     Returns:
         tuple: (access_key_ids, active_key_age, access_key_last_used)
     """
-    response = iam_client.list_access_keys(UserName=username)
-    access_keys = response['AccessKeyMetadata']
+    access_keys = [
+        k for page in utils.iter_pages(iam_client, 'list_access_keys', UserName=username)
+        for k in page['AccessKeyMetadata']
+    ]
 
     if not access_keys:
         return "None", "No Keys", "Never"
@@ -620,8 +622,10 @@ def get_role_tags(iam_client, role_name):
     Returns:
         str: Comma-separated list of key=value pairs
     """
-    response = iam_client.list_role_tags(RoleName=role_name)
-    tags = response.get('Tags', [])
+    tags = [
+        t for page in utils.iter_pages(iam_client, 'list_role_tags', RoleName=role_name)
+        for t in page.get('Tags', [])
+    ]
     tag_strings = [f"{tag['Key']}={tag['Value']}" for tag in tags]
     return ", ".join(tag_strings) if tag_strings else "None"
 
@@ -1286,8 +1290,11 @@ def collect_inline_policies(iam_client):
             utils.log_info(f"[{progress:.1f}%] Checking user {processed}/{total_entities}: {username}")
 
             try:
-                user_policies = iam_client.list_user_policies(UserName=username)
-                for policy_name in user_policies['PolicyNames']:
+                user_policy_names = [
+                    n for page in utils.iter_pages(iam_client, 'list_user_policies', UserName=username)
+                    for n in page['PolicyNames']
+                ]
+                for policy_name in user_policy_names:
                     policy_info = process_inline_policy(iam_client, 'User', username, policy_name)
                     if policy_info:
                         inline_policies.append(policy_info)
@@ -1303,8 +1310,11 @@ def collect_inline_policies(iam_client):
             utils.log_info(f"[{progress:.1f}%] Checking group {processed}/{total_entities}: {groupname}")
 
             try:
-                group_policies = iam_client.list_group_policies(GroupName=groupname)
-                for policy_name in group_policies['PolicyNames']:
+                group_policy_names = [
+                    n for page in utils.iter_pages(iam_client, 'list_group_policies', GroupName=groupname)
+                    for n in page['PolicyNames']
+                ]
+                for policy_name in group_policy_names:
                     policy_info = process_inline_policy(iam_client, 'Group', groupname, policy_name)
                     if policy_info:
                         inline_policies.append(policy_info)
@@ -1320,8 +1330,11 @@ def collect_inline_policies(iam_client):
             utils.log_info(f"[{progress:.1f}%] Checking role {processed}/{total_entities}: {rolename}")
 
             try:
-                role_policies = iam_client.list_role_policies(RoleName=rolename)
-                for policy_name in role_policies['PolicyNames']:
+                role_policy_names = [
+                    n for page in utils.iter_pages(iam_client, 'list_role_policies', RoleName=rolename)
+                    for n in page['PolicyNames']
+                ]
+                for policy_name in role_policy_names:
                     policy_info = process_inline_policy(iam_client, 'Role', rolename, policy_name)
                     if policy_info:
                         inline_policies.append(policy_info)

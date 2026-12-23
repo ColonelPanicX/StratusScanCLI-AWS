@@ -417,7 +417,7 @@ def _build_classification_job_row(job: dict, region: str) -> dict[str, Any]:
 
 def _scan_classification_jobs_region(region: str) -> list[dict[str, Any]]:
     """
-    Collect document classification jobs (limited to 30 most recent) from a
+    Collect document classification jobs (all jobs, every page) from a
     single region.
 
     Region-level failures propagate (see ``_scan_recognizers_region`` docstring
@@ -432,8 +432,7 @@ def _scan_classification_jobs_region(region: str) -> list[dict[str, Any]]:
 
     region_jobs = []
     paginator = comprehend_client.get_paginator('list_document_classification_jobs')
-    job_count = 0
-    for page in paginator.paginate(PaginationConfig={'MaxItems': 30}):
+    for page in paginator.paginate():
         jobs = page.get('DocumentClassificationJobPropertiesList', [])
 
         for job in jobs:
@@ -445,11 +444,7 @@ def _scan_classification_jobs_region(region: str) -> list[dict[str, Any]]:
                     f"{job.get('JobId', '<unknown>')}",
                     e,
                 )
-            finally:
-                job_count += 1
 
-            if job_count >= 30:
-                break
 
     utils.log_info(f"Collected {len(region_jobs)} document classification jobs in {region}")
     return region_jobs
@@ -471,7 +466,7 @@ def collect_document_classification_jobs(regions: list[str]) -> tuple[list[dict[
         collect_failures=True,
     )
     all_jobs = [j for result in region_results for j in result]
-    utils.log_info(f"Collected {len(all_jobs)} document classification jobs total (limited to 30 most recent per region)")
+    utils.log_info(f"Collected {len(all_jobs)} document classification jobs total (all jobs, every page per region)")
     return all_jobs, failed_regions
 
 
@@ -525,7 +520,7 @@ def _build_entities_job_row(job: dict, region: str) -> dict[str, Any]:
 
 def _scan_entities_jobs_region(region: str) -> list[dict[str, Any]]:
     """
-    Collect entities detection jobs (limited to 30 most recent) from a single
+    Collect entities detection jobs (all jobs, every page) from a single
     region.
 
     Region-level failures propagate (see ``_scan_recognizers_region`` docstring
@@ -540,8 +535,7 @@ def _scan_entities_jobs_region(region: str) -> list[dict[str, Any]]:
 
     region_jobs = []
     paginator = comprehend_client.get_paginator('list_entities_detection_jobs')
-    job_count = 0
-    for page in paginator.paginate(PaginationConfig={'MaxItems': 30}):
+    for page in paginator.paginate():
         jobs = page.get('EntitiesDetectionJobPropertiesList', [])
 
         for job in jobs:
@@ -553,11 +547,7 @@ def _scan_entities_jobs_region(region: str) -> list[dict[str, Any]]:
                     f"{job.get('JobId', '<unknown>')}",
                     e,
                 )
-            finally:
-                job_count += 1
 
-            if job_count >= 30:
-                break
 
     utils.log_info(f"Collected {len(region_jobs)} entities detection jobs in {region}")
     return region_jobs
@@ -579,7 +569,7 @@ def collect_entities_detection_jobs(regions: list[str]) -> tuple[list[dict[str, 
         collect_failures=True,
     )
     all_jobs = [j for result in region_results for j in result]
-    utils.log_info(f"Collected {len(all_jobs)} entities detection jobs total (limited to 30 most recent per region)")
+    utils.log_info(f"Collected {len(all_jobs)} entities detection jobs total (all jobs, every page per region)")
     return all_jobs, failed_regions
 
 
@@ -747,7 +737,12 @@ def main():
         filename = utils.create_export_filename(account_name, 'comprehend', region_suffix)
 
         utils.log_info(f"Exporting to {filename}...")
-        utils.save_multiple_dataframes_to_excel(dataframes, filename)
+        utils.save_multiple_dataframes_to_excel(
+            utils.with_coverage_notes(dataframes, [
+                ('Jobs', 'Document classification and entities detection jobs are read to the last page in every region; there is no cap.'),
+            ]),
+            filename,
+        )
 
         # Log summary
     elif not failed_regions:

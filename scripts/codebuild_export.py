@@ -418,7 +418,12 @@ def main():
         filename = utils.create_export_filename(account_name, 'codebuild', region_suffix)
 
         utils.log_info(f"Exporting to {filename}...")
-        utils.save_multiple_dataframes_to_excel(dataframes, filename)
+        utils.save_multiple_dataframes_to_excel(
+            utils.with_coverage_notes(dataframes, [
+                ('Recent Builds', 'A sample, not a full history: the 50 most recent builds per region (newest first). Older builds are not collected. Build projects and report groups are collected in full.'),
+            ]),
+            filename,
+        )
 
         # Log summary
     else:

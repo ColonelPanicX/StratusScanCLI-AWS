@@ -123,7 +123,24 @@ class TestSilentCollectionFailureRegression:
         None) WITHOUT raising — it must never be reported as a failed scope.
         """
 
-        class _EmptyInstancesClient:
+        class _PagedFake:
+            """Mixin: ``utils.iter_pages`` asks ``can_paginate`` and then pages through
+            ``get_paginator``; route that to the fake's own direct method so each fake
+            keeps returning (or raising) exactly what it did before #330."""
+
+            def can_paginate(self, operation):
+                return True
+
+            def get_paginator(self, operation):
+                owner = self
+
+                class _Paginator:
+                    def paginate(self, **kwargs):
+                        yield getattr(owner, operation)(**kwargs)
+
+                return _Paginator()
+
+        class _EmptyInstancesClient(_PagedFake):
             def list_instances(self):
                 return {"Instances": []}
 

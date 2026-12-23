@@ -190,8 +190,10 @@ def list_local_disks(gateway_arn: str, region: str) -> list[dict[str, Any]]:
 def list_tags_for_resource(resource_arn: str, region: str) -> list[dict[str, str]]:
     """List tags for a Storage Gateway resource."""
     sgw = utils.get_boto3_client('storagegateway', region_name=region)
-    response = sgw.list_tags_for_resource(ResourceARN=resource_arn)
-    return response.get('Tags', [])
+    return [
+        t for page in utils.iter_pages(sgw, 'list_tags_for_resource', ResourceARN=resource_arn)
+        for t in page.get('Tags', [])
+    ]
 
 
 # ============================================================================

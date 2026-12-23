@@ -1453,7 +1453,10 @@ def save_multiple_dataframes_to_excel(dataframes_dict: dict[str, Any], filename:
 
         # Per-sheet counts drive empty-suppression (skip only when ALL sheets are
         # empty) and the manifest's asset accounting.
-        sheets = {name: int(len(df)) for name, df in dataframes_dict.items()}
+        sheets = {
+            name: int(len(df)) for name, df in dataframes_dict.items()
+            if name != COVERAGE_SHEET_NAME  # notes are not exported data (#330)
+        }
         total_rows = sum(sheets.values())
         skipped = _maybe_skip_empty(filename, total_rows, sheets)
         if skipped is not None:
@@ -5037,6 +5040,87 @@ def paginate_with_progress(
         yield page
 
     logging.getLogger("stratusscan.utils").info("Processed %d page(s) of %s", page_num, operation_label)
+
+
+# Continuation-token member names, lower-cased, as botocore models spell them.
+_PAGE_TOKEN_NAMES = frozenset({
+    "nexttoken", "marker", "nextmarker", "continuationtoken", "nextcontinuationtoken",
+    "paginationtoken", "nextpagetoken", "nextrecordname", "nextpagemarker",
+})
+
+
+def iter_pages(client, operation: str, **kwargs):
+    """
+    Yield every response page of a list/describe operation (#330).
+
+    Uses botocore's paginator when one exists (``client.can_paginate``).
+    Otherwise follows the operation's own continuation token, with the token
+    member names read from the botocore service model, so an operation with no
+    shipped paginator is still read to the end rather than stopping at page one.
+    Errors propagate to the caller; nothing is swallowed here.
+
+    Example:
+        >>> for page in iter_pages(client, 'list_trails'):
+        ...     rows.extend(page.get('Trails', []))
+    """
+    if client.can_paginate(operation):
+        yield from client.get_paginator(operation).paginate(**kwargs)
+        return
+
+    model = client.meta.service_model.operation_model(client.meta.method_to_api_mapping[operation])
+    in_names = {m.lower(): m for m in (model.input_shape.members if model.input_shape else {})}
+    out_names = {m.lower(): m for m in (model.output_shape.members if model.output_shape else {})}
+    in_token = next((in_names[n] for n in in_names if n in _PAGE_TOKEN_NAMES), None)
+    out_candidates = [out_names[n] for n in out_names if n in _PAGE_TOKEN_NAMES]
+    # Prefer the "Next..." member over an echoed request token (e.g. Marker).
+    out_token = next((m for m in out_candidates if m.lower().startswith("next")), None) or (
+        out_candidates[0] if out_candidates else None
+    )
+    method = getattr(client, operation)
+    if not in_token or not out_token:
+        # No continuation token in the model: the single call is the whole result.
+        yield method(**kwargs)
+        return
+
+    params = dict(kwargs)
+    while True:
+        page = method(**params)
+        yield page
+        token = page.get(out_token)
+        if "IsTruncated" in out_names and not page.get("IsTruncated"):
+            return
+        if not token or token == params.get(in_token):
+            return
+        params[in_token] = token
+
+
+COVERAGE_SHEET_NAME = "Coverage Notes"
+
+
+def coverage_notes_frame(notes: list[tuple[str, str]]):
+    """
+    Build the "Coverage Notes" sheet: one row per deliberate cap, filter or
+    sampling rule, stated whether or not it was reached (#330). Each note is
+    ``(item, what was and was not collected)``.
+    """
+    import pandas as pd
+
+    return pd.DataFrame(
+        [{"Item": item, "Coverage": text} for item, text in notes],
+        columns=["Item", "Coverage"],
+    )
+
+
+def with_coverage_notes(sheets: dict[str, Any], notes: list[tuple[str, str]]) -> dict[str, Any]:
+    """
+    Return ``sheets`` plus the "Coverage Notes" sheet, for
+    ``save_multiple_dataframes_to_excel``. Every exporter that keeps a cap,
+    filter or sample calls this on every run, so the workbook always says what
+    it covers. The save helper does not count this sheet as exported data.
+    """
+    out = dict(sheets)
+    out[COVERAGE_SHEET_NAME] = coverage_notes_frame(notes)
+    return out
 
 
 def build_dataframe_in_batches(

@@ -67,7 +67,10 @@ def collect_landing_zone() -> dict[str, Any]:
     ct_client = utils.get_boto3_client('controltower', region_name=home_region)
 
     try:
-        landing_zones = ct_client.list_landing_zones()
+        lz_list = [
+            lz for page in utils.iter_pages(ct_client, 'list_landing_zones')
+            for lz in page.get('landingZones', [])
+        ]
     except ClientError as e:
         error_code = e.response['Error']['Code']
         if error_code in ('AccessDeniedException', 'ResourceNotFoundException'):
@@ -77,8 +80,6 @@ def collect_landing_zone() -> dict[str, Any]:
             )
             return {}
         raise
-
-    lz_list = landing_zones.get('landingZones', [])
 
     if not lz_list:
         utils.log_warning("No landing zone found. Control Tower may not be set up.")
@@ -182,7 +183,10 @@ def collect_organizational_units() -> list[dict[str, Any]]:
     org_client = utils.get_boto3_client('organizations')
 
     try:
-        roots = org_client.list_roots().get('Roots', [])
+        roots = [
+            r for page in utils.iter_pages(org_client, 'list_roots')
+            for r in page.get('Roots', [])
+        ]
     except ClientError as e:
         error_code = e.response['Error']['Code']
         if error_code in ('AWSOrganizationsNotInUseException', 'AccessDeniedException'):
