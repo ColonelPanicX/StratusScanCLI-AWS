@@ -507,7 +507,10 @@ def list_all_buckets(s3_client):
             "The installed botocore has no ListBuckets paginator; listing buckets in one "
             "call. An account with more than 10,000 buckets needs boto3/botocore >= 1.35.65."
         )
-        buckets.extend(s3_client.list_buckets().get('Buckets', []))
+        # iter_pages follows ContinuationToken itself when this botocore's model has
+        # it but ships no paginator; with neither, it makes the one plain call.
+        for page in utils.iter_pages(s3_client, 'list_buckets'):
+            buckets.extend(page.get('Buckets', []))
     return buckets
 
 

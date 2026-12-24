@@ -184,7 +184,13 @@ class TestMoto:
             VpcSettings={"VpcId": vpc, "SubnetIds": subnets},
         )["DirectoryId"]
         ws = boto3.client("workspaces", region_name=REGION)
-        ws.register_workspace_directory(DirectoryId=directory_id, EnableWorkDocs=False)
+        # EnableWorkDocs is required by older botocore models and rejected as an
+        # unknown parameter by current ones, so send it only if the model has it.
+        register_kwargs = {"DirectoryId": directory_id}
+        register_model = ws.meta.service_model.operation_model("RegisterWorkspaceDirectory")
+        if "EnableWorkDocs" in register_model.input_shape.members:
+            register_kwargs["EnableWorkDocs"] = False
+        ws.register_workspace_directory(**register_kwargs)
         ws.create_workspaces(Workspaces=[{
             "DirectoryId": directory_id, "UserName": "bob", "BundleId": "wsb-12345678",
             "Tags": [{"Key": "Env", "Value": "dev"}],

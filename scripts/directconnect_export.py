@@ -132,8 +132,12 @@ def _scan_connections_region(region: str) -> list[dict[str, Any]]:
     dx = utils.get_boto3_client('directconnect', region_name=region)
 
     # Get Direct Connect connections
-    response = dx.describe_connections()
-    connections = response.get('connections', [])
+    # No botocore paginator exists for Direct Connect; iter_pages follows the
+    # model's nextToken when the installed botocore has one (it is absent from
+    # 1.34.x models, where the single call is the whole result).
+    connections = []
+    for page in utils.iter_pages(dx, 'describe_connections'):
+        connections.extend(page.get('connections', []))
 
     for conn in connections:
         try:
@@ -184,8 +188,9 @@ def _scan_virtual_interfaces_region(region: str) -> list[dict[str, Any]]:
         dx = utils.get_boto3_client('directconnect', region_name=region)
 
         # Get Virtual Interfaces
-        response = dx.describe_virtual_interfaces()
-        vifs = response.get('virtualInterfaces', [])
+        vifs = []
+        for page in utils.iter_pages(dx, 'describe_virtual_interfaces'):
+            vifs.extend(page.get('virtualInterfaces', []))
 
         for vif in vifs:
             vif_id = vif.get('virtualInterfaceId', 'N/A')
@@ -274,8 +279,9 @@ def _scan_lags_region(region: str) -> list[dict[str, Any]]:
         dx = utils.get_boto3_client('directconnect', region_name=region)
 
         # Get LAGs
-        response = dx.describe_lags()
-        lags = response.get('lags', [])
+        lags = []
+        for page in utils.iter_pages(dx, 'describe_lags'):
+            lags.extend(page.get('lags', []))
 
         for lag in lags:
             lag_id = lag.get('lagId', 'N/A')

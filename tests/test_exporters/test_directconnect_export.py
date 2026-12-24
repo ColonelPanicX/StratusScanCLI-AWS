@@ -46,6 +46,19 @@ class FakeDirectConnectClient:
     def describe_connections(self):
         return {'connections': self._connections}
 
+    # utils.iter_pages asks the client for a paginator first; present one page.
+    def can_paginate(self, operation):
+        return operation == 'describe_connections'
+
+    def get_paginator(self, operation):
+        pages = [self.describe_connections()]
+
+        class _Paginator:
+            def paginate(self, **kwargs):
+                return iter(pages)
+
+        return _Paginator()
+
 
 class TestScanConnectionsRegion:
     """Happy-path collection."""
