@@ -3,19 +3,16 @@
 Tests for iam_rolesanywhere_export.py.
 
 Covers:
-- collect_trust_anchors() / collect_profiles() per-item guarding and
-  account-scope failure propagation
-- main()'s failed-scope tracking, finalize, and exit-code behavior
+- _scan_region() per-item guarding and per-Region failure propagation
+- main()'s failed-Region tracking, finalize, and exit-code behavior (including
+  the 10/11 back/exit codes)
 
-IAM Roles Anywhere is a global/account-scope service (not multi-region), so
-collect_trust_anchors() and collect_profiles() are the two PRIMARY
-account-scope collectors -- mirrors the scripts/iam_export.py account-scope
-pattern (see scripts/shield_export.py for the same fix applied to a single
-account-scope collector, and scripts/lambda_export.py for the finalize
-shape). moto's Roles Anywhere support is limited (``list_trust_anchors`` /
+IAM Roles Anywhere is Regional (Issue #340), so _scan_region() is the primary
+collector and utils.scan_regions_concurrent() supplies the failed Regions.
+moto's Roles Anywhere support is limited (``list_trust_anchors`` /
 ``list_profiles`` raise "Not yet implemented" -- see moto 5.1.21), so these
 tests drive the module through monkeypatched boto3 clients / module
-functions rather than real moto-backed Roles Anywhere state.
+functions. Real-client Stubber tests are in test_340_regions_instances.py.
 
 See .collab/audit/07.16.2026-silent-collection-failure-blast-radius.md
 """
@@ -29,7 +26,6 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).parent.parent.parent / "scripts"))
 import iam_rolesanywhere_export  # noqa: E402
-from iam_rolesanywhere_export import collect_profiles, collect_trust_anchors  # noqa: E402
 
 REGION = "us-east-1"
 
@@ -60,10 +56,13 @@ def _fake_rolesanywhere_client(trust_anchors=None, profiles=None):
             paginator.paginate.return_value = [{"trustAnchors": trust_anchors or []}]
         elif operation == "list_profiles":
             paginator.paginate.return_value = [{"profiles": profiles or []}]
+        elif operation == "list_crls":
+            paginator.paginate.return_value = [{"crls": []}]
         else:
             paginator.paginate.return_value = [{}]
         return paginator
 
+    client.can_paginate.return_value = True
     client.get_paginator.side_effect = get_paginator
     client.get_trust_anchor.return_value = {"trustAnchor": {}}
     client.get_profile.return_value = {"profile": {}}
@@ -72,123 +71,81 @@ def _fake_rolesanywhere_client(trust_anchors=None, profiles=None):
 
 class TestSilentCollectionFailureRegression:
     """
-    Regression tests for the 07.15.2026 / 07.16.2026 silent-collection-failure
-    audits, applied to IAM Roles Anywhere: collect_trust_anchors() and
-    collect_profiles() -- the two PRIMARY, global/account-scope collectors --
-    used to swallow a real API error into an empty list, indistinguishable
-    from an account with no trust anchors/profiles configured. main() also
-    had no way to signal that failure downstream. These tests cover: (a) a
-    malformed trust anchor / profile is skipped, not fatal; (b)
-    collect_trust_anchors() and collect_profiles() raise rather than
-    swallowing a real API error; (c) that a failure in either primary scope
-    surfaces through main() as a non-zero exit plus a
-    utils.report_collection_failures() call.
+    Regression tests for the silent-collection-failure audits, applied to
+    Regional IAM Roles Anywhere: a malformed item is skipped, a real API error
+    in a Region propagates (never an empty list), and a failed Region surfaces
+    through main() as a non-zero exit plus utils.report_collection_failures().
     """
 
-    # -- (a) Per-item guard: trust anchors ----------------------------------
-
     def test_malformed_trust_anchor_is_skipped_not_fatal(self, monkeypatch):
-        """One trust anchor that fails to process must not discard the others."""
         good = {"trustAnchorId": "good-id", "name": "good-anchor"}
         bad = {"trustAnchorId": "bad-id", "name": "bad-anchor"}
-
         client = _fake_rolesanywhere_client(trust_anchors=[good, bad])
         monkeypatch.setattr(iam_rolesanywhere_export.utils, "get_boto3_client", lambda *a, **kw: client)
 
         original = iam_rolesanywhere_export._build_trust_anchor_row
 
-        def raise_for_bad(client_arg, anchor):
+        def raise_for_bad(client_arg, anchor, region):
             if anchor.get("trustAnchorId") == "bad-id":
                 raise KeyError("SomeUnexpectedField")
-            return original(client_arg, anchor)
+            return original(client_arg, anchor, region)
 
         monkeypatch.setattr(iam_rolesanywhere_export, "_build_trust_anchor_row", raise_for_bad)
 
-        result = collect_trust_anchors()
+        result = iam_rolesanywhere_export._scan_region(REGION)
 
-        ids = {row["Trust Anchor ID"] for row in result}
+        ids = {row["Trust Anchor ID"] for row in result["trust_anchors"]}
         assert "good-id" in ids, "healthy trust anchor was lost when a sibling failed"
         assert "bad-id" not in ids, "malformed trust anchor should have been skipped"
-
-    # -- (a) Per-item guard: profiles ----------------------------------------
+        assert result["skipped"] == 1, "the skipped item must be counted for Coverage Notes"
+        assert all(row["Region"] == REGION for row in result["trust_anchors"])
 
     def test_malformed_profile_is_skipped_not_fatal(self, monkeypatch):
-        """One profile that fails to process must not discard the others."""
         good = {"profileId": "good-id", "name": "good-profile"}
         bad = {"profileId": "bad-id", "name": "bad-profile"}
-
         client = _fake_rolesanywhere_client(profiles=[good, bad])
         monkeypatch.setattr(iam_rolesanywhere_export.utils, "get_boto3_client", lambda *a, **kw: client)
 
         original = iam_rolesanywhere_export._build_profile_row
 
-        def raise_for_bad(client_arg, profile):
+        def raise_for_bad(client_arg, profile, region):
             if profile.get("profileId") == "bad-id":
                 raise KeyError("SomeUnexpectedField")
-            return original(client_arg, profile)
+            return original(client_arg, profile, region)
 
         monkeypatch.setattr(iam_rolesanywhere_export, "_build_profile_row", raise_for_bad)
 
-        result = collect_profiles()
+        result = iam_rolesanywhere_export._scan_region(REGION)
 
-        ids = {row["Profile ID"] for row in result}
-        assert "good-id" in ids, "healthy profile was lost when a sibling failed"
-        assert "bad-id" not in ids, "malformed profile should have been skipped"
+        ids = {row["Profile ID"] for row in result["profiles"]}
+        assert "good-id" in ids and "bad-id" not in ids
 
-    # -- (b) Account-scope failure propagation: trust anchors ---------------
+    @pytest.mark.parametrize("operation", ["list_trust_anchors", "list_profiles", "list_crls"])
+    def test_scan_region_raises_on_api_error_not_swallowed(self, monkeypatch, operation):
+        client = _fake_rolesanywhere_client()
+        original = client.get_paginator.side_effect
 
-    def test_collect_trust_anchors_raises_on_api_error_not_swallowed(self, monkeypatch):
-        """A real Roles Anywhere API error during trust anchor collection must
-        propagate, not collapse to an empty list."""
+        def get_paginator(op):
+            if op == operation:
+                raise botocore.exceptions.ClientError(
+                    {"Error": {"Code": "InternalServerException", "Message": "Something broke"}},
+                    "ListX",
+                )
+            return original(op)
 
-        def boom(*args, **kwargs):
-            raise botocore.exceptions.ClientError(
-                {"Error": {"Code": "InternalServerException", "Message": "Something broke"}},
-                "ListTrustAnchors",
-            )
-
-        client = MagicMock()
-        client.get_paginator.side_effect = boom
+        client.get_paginator.side_effect = get_paginator
         monkeypatch.setattr(iam_rolesanywhere_export.utils, "get_boto3_client", lambda *a, **kw: client)
 
         with pytest.raises(botocore.exceptions.ClientError):
-            collect_trust_anchors()
+            iam_rolesanywhere_export._scan_region(REGION)
 
-    # -- (b) Account-scope failure propagation: profiles ---------------------
-
-    def test_collect_profiles_raises_on_api_error_not_swallowed(self, monkeypatch):
-        """A real Roles Anywhere API error during profile collection must
-        propagate, not collapse to an empty list."""
-
-        def boom(*args, **kwargs):
-            raise botocore.exceptions.ClientError(
-                {"Error": {"Code": "InternalServerException", "Message": "Something broke"}},
-                "ListProfiles",
-            )
-
-        client = MagicMock()
-        client.get_paginator.side_effect = boom
-        monkeypatch.setattr(iam_rolesanywhere_export.utils, "get_boto3_client", lambda *a, **kw: client)
-
-        with pytest.raises(botocore.exceptions.ClientError):
-            collect_profiles()
-
-    # -- (c) main(): failure surfaced, non-zero exit -------------------------
-
-    def _patch_common_main(self, monkeypatch):
-        monkeypatch.setattr(iam_rolesanywhere_export.utils, "ensure_dependencies", lambda *a, **kw: True)
-        monkeypatch.setattr(iam_rolesanywhere_export.utils, "setup_logging", lambda *a, **kw: None)
-        monkeypatch.setattr(
-            iam_rolesanywhere_export.utils,
-            "print_script_banner",
-            lambda *a, **kw: ("123456789012", "test-account"),
-        )
-        monkeypatch.setattr(
-            iam_rolesanywhere_export.utils,
-            "validate_aws_credentials",
-            lambda *a, **kw: (True, "123456789012", None),
-        )
-        monkeypatch.setattr(iam_rolesanywhere_export, "collect_crls", lambda: [])
+    def _patch_common_main(self, monkeypatch, regions=None):
+        u = iam_rolesanywhere_export.utils
+        monkeypatch.setattr(u, "ensure_dependencies", lambda *a, **kw: True)
+        monkeypatch.setattr(u, "setup_logging", lambda *a, **kw: None)
+        monkeypatch.setattr(u, "print_script_banner", lambda *a, **kw: ("123456789012", "test-account"))
+        monkeypatch.setattr(u, "validate_aws_credentials", lambda *a, **kw: (True, "123456789012", None))
+        monkeypatch.setattr(u, "prompt_region_selection", lambda *a, **kw: regions or [REGION])
 
         calls = {}
 
@@ -198,23 +155,15 @@ class TestSilentCollectionFailureRegression:
             calls["failed_scopes"] = failed_scopes
             return "fake-marker.txt"
 
-        monkeypatch.setattr(iam_rolesanywhere_export.utils, "report_collection_failures", fake_report)
+        monkeypatch.setattr(u, "report_collection_failures", fake_report)
         return calls
 
-    def test_main_trust_anchors_failure_exits_nonzero_and_reports(self, monkeypatch):
-        """A trust-anchor API failure in main() must exit non-zero and call
-        utils.report_collection_failures -- never silently collapse into an
-        empty export."""
-        calls = self._patch_common_main(monkeypatch)
-
-        def boom():
-            raise botocore.exceptions.ClientError(
-                {"Error": {"Code": "InternalServerException", "Message": "Something broke"}},
-                "ListTrustAnchors",
-            )
-
-        monkeypatch.setattr(iam_rolesanywhere_export, "collect_trust_anchors", boom)
-        monkeypatch.setattr(iam_rolesanywhere_export, "collect_profiles", lambda: [])
+    def test_main_failed_region_exits_nonzero_and_reports(self, monkeypatch):
+        calls = self._patch_common_main(monkeypatch, ["us-east-1", "eu-west-1"])
+        monkeypatch.setattr(
+            iam_rolesanywhere_export, "collect_all",
+            lambda regions: ([], [], [], [("Regions scanned", "x")], [("eu-west-1", "AccessDenied")]),
+        )
 
         with pytest.raises(SystemExit) as exc_info:
             iam_rolesanywhere_export.main()
@@ -222,47 +171,28 @@ class TestSilentCollectionFailureRegression:
         assert exc_info.value.code == 1
         assert calls.get("account_name") == "test-account"
         assert calls.get("resource_type") == "iam-rolesanywhere"
-        assert calls.get("failed_scopes")
-        assert calls["failed_scopes"][0][0] == "trust_anchors"
-
-    def test_main_profiles_failure_exits_nonzero_and_reports(self, monkeypatch):
-        """A profiles API failure in main() must exit non-zero and call
-        utils.report_collection_failures -- never silently collapse into an
-        empty export."""
-        calls = self._patch_common_main(monkeypatch)
-
-        def boom():
-            raise botocore.exceptions.ClientError(
-                {"Error": {"Code": "InternalServerException", "Message": "Something broke"}},
-                "ListProfiles",
-            )
-
-        monkeypatch.setattr(iam_rolesanywhere_export, "collect_trust_anchors", lambda: [])
-        monkeypatch.setattr(iam_rolesanywhere_export, "collect_profiles", boom)
-
-        with pytest.raises(SystemExit) as exc_info:
-            iam_rolesanywhere_export.main()
-
-        assert exc_info.value.code == 1
-        assert calls.get("account_name") == "test-account"
-        assert calls.get("resource_type") == "iam-rolesanywhere"
-        assert calls.get("failed_scopes")
-        assert calls["failed_scopes"][0][0] == "profiles"
+        assert calls["failed_scopes"] == [("rolesanywhere (eu-west-1)", "AccessDenied")]
 
     def test_main_genuinely_empty_exits_zero_no_marker(self, monkeypatch):
-        """Both primary scopes succeeding with no data is a legitimate,
-        genuinely-empty state -- exit 0 (implicit), and
-        utils.report_collection_failures is never called (no
-        *-FAILED-*.txt marker is written)."""
         calls = self._patch_common_main(monkeypatch)
+        monkeypatch.setattr(
+            iam_rolesanywhere_export, "collect_all",
+            lambda regions: ([], [], [], [("Regions scanned", "x")], []),
+        )
 
-        monkeypatch.setattr(iam_rolesanywhere_export, "collect_trust_anchors", lambda: [])
-        monkeypatch.setattr(iam_rolesanywhere_export, "collect_profiles", lambda: [])
-
-        # main() does not sys.exit() on the success path; it simply returns.
         iam_rolesanywhere_export.main()
 
         assert "failed_scopes" not in calls
+
+    @pytest.mark.parametrize("answer,code", [("back", 10), ("exit", 11)])
+    def test_main_region_prompt_back_and_exit_codes(self, monkeypatch, answer, code):
+        self._patch_common_main(monkeypatch)
+        monkeypatch.setattr(iam_rolesanywhere_export.utils, "prompt_region_selection", lambda *a, **kw: answer)
+
+        with pytest.raises(SystemExit) as exc_info:
+            iam_rolesanywhere_export.main()
+
+        assert exc_info.value.code == code
 
 
 if __name__ == "__main__":

@@ -642,6 +642,7 @@ Exporters fully covered by SecurityAudit and/or ViewOnlyAccess: 75 of 106.
 | `identitystore:ListGroupMembershipsForMember` | required | yes | NO | yes | yes |
 | `identitystore:ListGroups` | required | yes | NO | yes | yes |
 | `identitystore:ListUsers` | required | yes | NO | yes | yes |
+| `organizations:DescribeOrganization` | required | yes | NO | yes | yes |
 | `organizations:ListAccounts` | required | yes | yes | yes | yes |
 | `sso:DescribePermissionSet` | required | yes | yes | yes | yes |
 | `sso:GetInlinePolicyForPermissionSet` | required | yes | yes | yes | yes |

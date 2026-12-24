@@ -171,7 +171,7 @@ class TestIdentityCenterHomeRegion:
         assert idc._HOME_REGION == "eu-west-1"
         # Every later call goes to the discovered Region, not the partition default.
         assert idc._identity_center_region() == "eu-west-1"
-        assert asked == [("sso-admin", "us-east-1")]
+        assert [a for a in asked if a[0] == "sso-admin"] == [("sso-admin", "us-east-1")]
 
     @needs_region_scope
     def test_home_region_from_regions_list_when_primary_field_absent(self, monkeypatch):

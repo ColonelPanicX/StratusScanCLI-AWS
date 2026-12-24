@@ -54,6 +54,7 @@ REQUIRED_ACTIONS = [
     "identitystore:ListGroupMembershipsForMember",
     "identitystore:ListGroups",
     "identitystore:ListUsers",
+    "organizations:DescribeOrganization",
     "organizations:ListAccounts",
     "sso:DescribePermissionSet",
     "sso:GetInlinePolicyForPermissionSet",
@@ -76,7 +77,8 @@ args = utils.parse_script_args("Export IAM Identity Center (SSO) configuration t
 # Instance discovery
 # ---------------------------------------------------------------------------
 
-# Region the Identity Center instance lives in, set by get_identity_center_instance().
+# Region of the instance being read right now, set by _use_instance() (the instances
+# are read one after another, never concurrently).
 # Every sso-admin / identitystore call must go to this Region: the instance's
 # data is stored where it was enabled (IAM Identity Center User Guide, regions.html).
 _HOME_REGION: Optional[str] = None
@@ -87,18 +89,50 @@ def _identity_center_region() -> str:
     if not _HOME_REGION:
         raise RuntimeError(
             "IAM Identity Center home Region was not discovered; "
-            "get_identity_center_instance() must succeed before any collector runs."
+            "discover_identity_center_instances() must succeed before any collector runs."
         )
     return _HOME_REGION
 
 
+# Every instance ListInstances returned, with its resolved Region and type; set by
+# discover_identity_center_instances() and read by the Coverage Notes / Instances sheet.
+_INSTANCES: list = []
+
 def _identity_center_notes():
-    """Coverage Notes rows stating which Region the export read from."""
-    return [(
-        'IAM Identity Center home Region',
-        f'Read from {_HOME_REGION}, the instance\'s primary Region as reported by '
-        'sso-admin ListInstances (PrimaryRegion).',
+    """Coverage Notes rows stating which instances and Regions the export read."""
+    if not _INSTANCES:
+        return [(
+            'IAM Identity Center home Region',
+            f'Read from {_HOME_REGION}, the instance\'s primary Region as reported by '
+            'sso-admin ListInstances (PrimaryRegion).',
+        )]
+    notes = [(
+        'IAM Identity Center instances',
+        f'{len(_INSTANCES)} instance(s) visible to the caller in sso-admin ListInstances '
+        '(RegionScope=ALL_REGIONS) are listed on the "Identity Center Instances" sheet. '
+        'Each instance was read from its own primary Region (PrimaryRegion), and every '
+        'row carries the Instance ARN, owner account, primary Region and type columns.',
+    ), (
+        'IAM Identity Center instance type',
+        'The ListInstances response has no organization/account field (InstanceMetadata, '
+        'sso-admin API Reference). The type is inferred: an instance owned by the '
+        'Organizations management account (organizations DescribeOrganization) is an '
+        'organization instance; an instance owned by any other account, or any instance '
+        'when the account is not in an organization, is an account instance. When '
+        'DescribeOrganization is denied the type is "Undetermined".',
     )]
+    for inst in _INSTANCES:
+        if not _instance_collectable(inst):
+            notes.append((
+                f"Instance {inst.get('InstanceArn')}",
+                f"Listed but not collected: status is {inst.get('Status')}, not ACTIVE.",
+            ))
+    return notes
+
+
+def _instance_collectable(instance):
+    """Only an ACTIVE instance (or one whose status the API did not report) is read."""
+    return instance.get('Status') in (None, '', 'ACTIVE')
 
 
 def _list_instances(region, all_regions):
@@ -122,14 +156,48 @@ def _instance_home_region(instance, probed_region):
     return probed_region
 
 
-def get_identity_center_instance():
+def _management_account_id():
     """
-    Get the IAM Identity Center instance ARN and Identity Store ID, and find
-    the Region the instance lives in.
+    ``(management_account_id, state)`` from Organizations DescribeOrganization.
+
+    state is ``'in-org'``, ``'no-org'`` (the account is not in an organization) or
+    ``'unknown'`` (the call failed, for example AccessDenied). This is a probe whose
+    failure is an answer (instance type "Undetermined"), so it stays out of the
+    failure ledger.
+    """
+    try:
+        with utils.suppress_failure_ledger():
+            client = utils.get_boto3_client('organizations')
+            org = client.describe_organization().get('Organization', {})
+    except ClientError as e:
+        if e.response.get('Error', {}).get('Code') == 'AWSOrganizationsNotInUseException':
+            return None, 'no-org'
+        return None, 'unknown'
+    except Exception:  # noqa: BLE001 - endpoint/connection trouble is also "unknown"
+        return None, 'unknown'
+    manager = org.get('ManagementAccountId') or org.get('MasterAccountId')
+    return (manager, 'in-org') if manager else (None, 'unknown')
+
+
+def _instance_type(instance, management_account, state):
+    """Organization or account instance, inferred from the owner account (see notes)."""
+    if state == 'no-org':
+        return 'Account instance (inferred: account is not in an organization)'
+    if state == 'unknown' or not instance.get('OwnerAccountId'):
+        return 'Undetermined (organizations:DescribeOrganization unavailable)'
+    if instance['OwnerAccountId'] == management_account:
+        return 'Organization instance (inferred: owned by the management account)'
+    return 'Account instance (inferred: not owned by the management account)'
+
+
+def discover_identity_center_instances():
+    """
+    Every IAM Identity Center instance visible to the caller, each with the
+    Region it must be read from.
 
     ListInstances is Regional. With ``RegionScope=ALL_REGIONS`` it returns the
     instances visible to the caller across all Regions, each with its
-    ``PrimaryRegion`` (sso-admin API Reference, ListInstances), so the home
+    ``PrimaryRegion`` (sso-admin API Reference, ListInstances), so every home
     Region is read from AWS, not assumed. The partition's default Region is
     asked first. An SDK that predates ``RegionScope`` can only see one Region
     per call, so each configured default Region is probed instead; an empty
@@ -137,20 +205,22 @@ def get_identity_center_instance():
     raises instead of reporting "not enabled".
 
     Not wrapped in ``aws_error_handler``: a swallowed error here would return
-    (None, None), which is indistinguishable from IAM Identity Center being
-    genuinely disabled. (None, None) is returned only when an all-Regions
+    an empty list, which is indistinguishable from IAM Identity Center being
+    genuinely disabled. ``[]`` is returned only when an all-Regions
     ListInstances succeeded and listed nothing.
 
     Returns:
-        tuple: (instance_arn, identity_store_id), or (None, None) if IAM
-            Identity Center is not enabled in any Region.
+        list[dict]: One dict per instance with InstanceArn, IdentityStoreId,
+            OwnerAccountId, PrimaryRegion (resolved), Name, Status, InstanceType.
 
     Raises:
-        RuntimeError: The home Region could not be determined.
+        RuntimeError: The Regions could not be determined.
+        ValueError: An instance lacks InstanceArn/IdentityStoreId.
         Exception: Any other AWS error (never masked as "not enabled").
     """
-    global _HOME_REGION
+    global _HOME_REGION, _INSTANCES
     _HOME_REGION = None
+    _INSTANCES = []
 
     probes = [utils.get_partition_default_region()]
     probes += [r for r in utils.get_default_regions() if r not in probes]
@@ -183,20 +253,131 @@ def get_identity_center_instance():
     if not instances:
         utils.log_warning("ListInstances across all Regions returned no IAM Identity Center instances.")
         utils.log_info("IAM Identity Center may not be enabled or configured.")
-        return None, None
+        return []
 
-    instance = instances[0]
-    instance_arn = instance.get('InstanceArn')
-    identity_store_id = instance.get('IdentityStoreId')
+    management_account, state = _management_account_id()
+    found, seen = [], set()
+    for instance in instances:
+        instance_arn = instance.get('InstanceArn')
+        identity_store_id = instance.get('IdentityStoreId')
+        if not instance_arn or not identity_store_id:
+            raise ValueError(
+                f"IAM Identity Center instance response is missing InstanceArn/IdentityStoreId: {instance}"
+            )
+        if instance_arn in seen:
+            continue
+        seen.add(instance_arn)
+        found.append({
+            'InstanceArn': instance_arn,
+            'IdentityStoreId': identity_store_id,
+            'OwnerAccountId': instance.get('OwnerAccountId') or '',
+            'PrimaryRegion': _instance_home_region(instance, probed_region),
+            'Name': instance.get('Name') or '',
+            'Status': instance.get('Status') or '',
+            'InstanceType': _instance_type(instance, management_account, state),
+        })
 
-    if not instance_arn or not identity_store_id:
-        raise ValueError(
-            f"IAM Identity Center instance response is missing InstanceArn/IdentityStoreId: {instance}"
+    _INSTANCES = found
+    for inst in found:
+        utils.log_success(
+            f"Found IAM Identity Center instance: {inst['InstanceArn']} "
+            f"(home Region {inst['PrimaryRegion']}, {inst['InstanceType']})"
         )
+    return found
 
-    _HOME_REGION = _instance_home_region(instance, probed_region)
-    utils.log_success(f"Found IAM Identity Center instance: {instance_arn} (home Region {_HOME_REGION})")
-    return instance_arn, identity_store_id
+
+def get_identity_center_instance():
+    """
+    First instance only, as ``(instance_arn, identity_store_id)``; ``(None, None)``
+    when none exist. Kept for single-instance callers: it points the module at the
+    first instance's Region and warns when others exist. The export run functions
+    do not use it; they read every instance (#340).
+    """
+    global _HOME_REGION
+    found = discover_identity_center_instances()
+    if not found:
+        return None, None
+    if len(found) > 1:
+        utils.log_warning(
+            f"{len(found)} IAM Identity Center instances are visible; "
+            "get_identity_center_instance() returns only the first."
+        )
+    _HOME_REGION = found[0]['PrimaryRegion']
+    return found[0]['InstanceArn'], found[0]['IdentityStoreId']
+
+
+def _use_instance(instance):
+    """Point every collector at this instance's Region."""
+    global _HOME_REGION
+    _HOME_REGION = instance['PrimaryRegion']
+
+
+def _tag_rows(instance, rows):
+    """Prefix each row with the instance identity columns."""
+    ident = {
+        'Instance ARN': instance['InstanceArn'],
+        'Instance Owner Account ID': instance['OwnerAccountId'] or 'N/A',
+        'Instance Primary Region': instance['PrimaryRegion'],
+        'Instance Type': instance['InstanceType'],
+    }
+    return [{**ident, **row} for row in rows]
+
+
+def _collect_per_instance(instances, scope, collector, failed_scopes):
+    """
+    Run ``collector(instance)`` against every collectable instance, in that
+    instance's own Region, and return the rows tagged with the instance.
+
+    A failure in one instance is recorded in ``failed_scopes`` under that
+    instance's ARN and does not stop the others.
+    """
+    rows = []
+    for instance in instances:
+        if not _instance_collectable(instance):
+            utils.log_warning(
+                f"Instance {instance['InstanceArn']} is {instance['Status']}, not ACTIVE; "
+                "listed on the Instances sheet but not collected."
+            )
+            continue
+        _use_instance(instance)
+        try:
+            data = collector(instance)
+        except Exception as e:
+            failed_scopes.append((f"{scope} [{instance['InstanceArn']}]", str(e)))
+            continue
+        rows.extend(_tag_rows(instance, data))
+    return rows
+
+
+def _discover_for_run(failed_scopes):
+    """Discovery for a run function; a failure is recorded, never read as 'not enabled'."""
+    try:
+        return discover_identity_center_instances()
+    except Exception as e:
+        failed_scopes.append(("Identity Center Instance Discovery", str(e)))
+        return []
+
+
+def _with_instances_sheet(data_frames):
+    """Add the "Identity Center Instances" sheet (one row per instance, collected or not)."""
+    import pandas as pd
+
+    rows = [{
+        'Instance ARN': i['InstanceArn'],
+        'Instance Name': i['Name'] or 'N/A',
+        'Instance Owner Account ID': i['OwnerAccountId'] or 'N/A',
+        'Instance Primary Region': i['PrimaryRegion'],
+        'Instance Type': i['InstanceType'],
+        'Identity Store ID': i['IdentityStoreId'],
+        'Status': i['Status'] or 'N/A',
+        'Collected': 'Yes' if _instance_collectable(i) else 'No',
+    } for i in _INSTANCES]
+    out = dict(data_frames)
+    if rows:
+        out['Identity Center Instances'] = utils.sanitize_for_export(
+            utils.prepare_dataframe_for_export(pd.DataFrame(rows))
+        )
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -1670,7 +1851,7 @@ def _export_users_to_excel(users_data, account_id, account_name):
         }
 
         output_path = utils.save_multiple_dataframes_to_excel(
-            utils.with_coverage_notes(data_frames, _identity_center_notes()), filename
+            utils.with_coverage_notes(_with_instances_sheet(data_frames), _identity_center_notes()), filename
         )
 
         if output_path:
@@ -1759,7 +1940,7 @@ def _export_combined_to_excel(users_data, groups_data, permission_sets_data, acc
         data_frames['Summary'] = summary_df
 
         output_path = utils.save_multiple_dataframes_to_excel(
-            utils.with_coverage_notes(data_frames, _identity_center_notes()), filename
+            utils.with_coverage_notes(_with_instances_sheet(data_frames), _identity_center_notes()), filename
         )
 
         if output_path:
@@ -1839,7 +2020,7 @@ def _export_groups_to_excel(groups_data, account_id, account_name):
         }
 
         output_path = utils.save_multiple_dataframes_to_excel(
-            utils.with_coverage_notes(data_frames, _identity_center_notes()), filename
+            utils.with_coverage_notes(_with_instances_sheet(data_frames), _identity_center_notes()), filename
         )
 
         if output_path:
@@ -1910,7 +2091,7 @@ def _export_permission_sets_to_excel(permission_sets_data, account_id, account_n
         }
 
         output_path = utils.save_multiple_dataframes_to_excel(
-            utils.with_coverage_notes(data_frames, _identity_center_notes()), filename
+            utils.with_coverage_notes(_with_instances_sheet(data_frames), _identity_center_notes()), filename
         )
 
         if output_path:
@@ -2014,7 +2195,7 @@ def _export_comprehensive_to_excel(users_data, groups_data, permission_sets_data
         data_frames['Summary'] = summary_df
 
         output_path = utils.save_multiple_dataframes_to_excel(
-            utils.with_coverage_notes(data_frames, _identity_center_notes()), filename
+            utils.with_coverage_notes(_with_instances_sheet(data_frames), _identity_center_notes()), filename
         )
 
         if output_path:
@@ -2054,23 +2235,20 @@ def _report_and_exit_if_failed(account_name, resource_type, failed_scopes):
 
 
 def _run_users_export(account_id, account_name):
-    """Collect Identity Center users; export users-only workbook."""
+    """Collect Identity Center users from every instance; export users-only workbook."""
     failed_scopes = []
     resource_type = "iam-identity-center-users"
 
-    try:
-        instance_arn, identity_store_id = get_identity_center_instance()
-    except Exception as e:
-        failed_scopes.append(("Identity Center Instance Discovery", str(e)))
-        instance_arn, identity_store_id = None, None
+    instances = _discover_for_run(failed_scopes)
 
     users_data = []
-    if identity_store_id:
+    if instances:
         utils.log_info("Collecting Identity Center users...")
-        try:
-            users_data = collect_identity_center_users(identity_store_id, instance_arn)
-        except Exception as e:
-            failed_scopes.append(("Identity Center Users", str(e)))
+        users_data = _collect_per_instance(
+            instances, "Identity Center Users",
+            lambda i: collect_identity_center_users(i['IdentityStoreId'], i['InstanceArn']),
+            failed_scopes,
+        )
     elif not failed_scopes:
         utils.log_warning("IAM Identity Center is not enabled/configured in this account. Nothing to export.")
 
@@ -2083,36 +2261,35 @@ def _run_users_export(account_id, account_name):
 
 
 def _run_combined_export(account_id, account_name):
-    """Collect Identity Center users, groups, and permission sets; export combined workbook."""
+    """Collect users, groups and permission sets from every instance; export combined workbook."""
     failed_scopes = []
     resource_type = "iam-identity-center"
 
-    try:
-        instance_arn, identity_store_id = get_identity_center_instance()
-    except Exception as e:
-        failed_scopes.append(("Identity Center Instance Discovery", str(e)))
-        instance_arn, identity_store_id = None, None
+    instances = _discover_for_run(failed_scopes)
 
     users_data, groups_data, permission_sets_data = [], [], []
 
-    if instance_arn:
+    if instances:
         utils.log_info("Collecting Identity Center users...")
-        try:
-            users_data = collect_identity_center_users(identity_store_id, instance_arn)
-        except Exception as e:
-            failed_scopes.append(("Identity Center Users", str(e)))
+        users_data = _collect_per_instance(
+            instances, "Identity Center Users",
+            lambda i: collect_identity_center_users(i['IdentityStoreId'], i['InstanceArn']),
+            failed_scopes,
+        )
 
         utils.log_info("Collecting Identity Center groups...")
-        try:
-            groups_data = collect_identity_center_groups(identity_store_id)
-        except Exception as e:
-            failed_scopes.append(("Identity Center Groups", str(e)))
+        groups_data = _collect_per_instance(
+            instances, "Identity Center Groups",
+            lambda i: collect_identity_center_groups(i['IdentityStoreId']),
+            failed_scopes,
+        )
 
         utils.log_info("Collecting permission sets...")
-        try:
-            permission_sets_data = collect_permission_sets(instance_arn)
-        except Exception as e:
-            failed_scopes.append(("Identity Center Permission Sets", str(e)))
+        permission_sets_data = _collect_per_instance(
+            instances, "Identity Center Permission Sets",
+            lambda i: collect_permission_sets(i['InstanceArn']),
+            failed_scopes,
+        )
     elif not failed_scopes:
         utils.log_warning("IAM Identity Center is not enabled/configured in this account. Nothing to export.")
 
@@ -2125,23 +2302,20 @@ def _run_combined_export(account_id, account_name):
 
 
 def _run_groups_export(account_id, account_name):
-    """Collect Identity Center groups with detailed member info; export groups workbook."""
+    """Collect groups (with member details) from every instance; export groups workbook."""
     failed_scopes = []
     resource_type = "iam-identity-center-groups"
 
-    try:
-        _instance_arn, identity_store_id = get_identity_center_instance()
-    except Exception as e:
-        failed_scopes.append(("Identity Center Instance Discovery", str(e)))
-        identity_store_id = None
+    instances = _discover_for_run(failed_scopes)
 
     groups_data = []
-    if identity_store_id:
+    if instances:
         utils.log_info("Collecting Identity Center groups (detailed)...")
-        try:
-            groups_data = collect_identity_center_groups_detailed(identity_store_id)
-        except Exception as e:
-            failed_scopes.append(("Identity Center Groups", str(e)))
+        groups_data = _collect_per_instance(
+            instances, "Identity Center Groups",
+            lambda i: collect_identity_center_groups_detailed(i['IdentityStoreId']),
+            failed_scopes,
+        )
     elif not failed_scopes:
         utils.log_warning("IAM Identity Center is not enabled/configured in this account. Nothing to export.")
 
@@ -2154,23 +2328,20 @@ def _run_groups_export(account_id, account_name):
 
 
 def _run_permission_sets_export(account_id, account_name):
-    """Collect Identity Center permission sets; export permission sets workbook."""
+    """Collect permission sets from every instance; export permission sets workbook."""
     failed_scopes = []
     resource_type = "iam-identity-center-permission-sets"
 
-    try:
-        instance_arn, identity_store_id = get_identity_center_instance()
-    except Exception as e:
-        failed_scopes.append(("Identity Center Instance Discovery", str(e)))
-        instance_arn = None
+    instances = _discover_for_run(failed_scopes)
 
     permission_sets_data = []
-    if instance_arn:
+    if instances:
         utils.log_info("Collecting permission sets...")
-        try:
-            permission_sets_data = collect_permission_sets(instance_arn)
-        except Exception as e:
-            failed_scopes.append(("Identity Center Permission Sets", str(e)))
+        permission_sets_data = _collect_per_instance(
+            instances, "Identity Center Permission Sets",
+            lambda i: collect_permission_sets(i['InstanceArn']),
+            failed_scopes,
+        )
     elif not failed_scopes:
         utils.log_warning("IAM Identity Center is not enabled/configured in this account. Nothing to export.")
 
@@ -2183,36 +2354,35 @@ def _run_permission_sets_export(account_id, account_name):
 
 
 def _run_comprehensive_export(account_id, account_name):
-    """Collect all Identity Center resources; export comprehensive workbook."""
+    """Collect all resources from every instance; export comprehensive workbook."""
     failed_scopes = []
     resource_type = "iam-identity-center-comprehensive"
 
-    try:
-        instance_arn, identity_store_id = get_identity_center_instance()
-    except Exception as e:
-        failed_scopes.append(("Identity Center Instance Discovery", str(e)))
-        instance_arn, identity_store_id = None, None
+    instances = _discover_for_run(failed_scopes)
 
     users_data, groups_data, permission_sets_data = [], [], []
 
-    if instance_arn:
+    if instances:
         utils.log_info("Collecting comprehensive Identity Center users...")
-        try:
-            users_data = collect_comprehensive_users(identity_store_id, instance_arn)
-        except Exception as e:
-            failed_scopes.append(("Identity Center Users", str(e)))
+        users_data = _collect_per_instance(
+            instances, "Identity Center Users",
+            lambda i: collect_comprehensive_users(i['IdentityStoreId'], i['InstanceArn']),
+            failed_scopes,
+        )
 
         utils.log_info("Collecting comprehensive Identity Center groups...")
-        try:
-            groups_data = collect_comprehensive_groups(identity_store_id, instance_arn)
-        except Exception as e:
-            failed_scopes.append(("Identity Center Groups", str(e)))
+        groups_data = _collect_per_instance(
+            instances, "Identity Center Groups",
+            lambda i: collect_comprehensive_groups(i['IdentityStoreId'], i['InstanceArn']),
+            failed_scopes,
+        )
 
         utils.log_info("Collecting comprehensive permission sets...")
-        try:
-            permission_sets_data = collect_comprehensive_permission_sets(instance_arn)
-        except Exception as e:
-            failed_scopes.append(("Identity Center Permission Sets", str(e)))
+        permission_sets_data = _collect_per_instance(
+            instances, "Identity Center Permission Sets",
+            lambda i: collect_comprehensive_permission_sets(i['InstanceArn']),
+            failed_scopes,
+        )
     elif not failed_scopes:
         utils.log_warning("IAM Identity Center is not enabled/configured in this account. Nothing to export.")
 

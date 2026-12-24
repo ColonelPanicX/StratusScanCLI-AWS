@@ -16,14 +16,18 @@ This includes trust anchors, profiles, CRLs (Certificate Revocation Lists), and 
 Collected information includes: Trust Anchors (with source types and status), Profiles (with role
 assumptions and session durations), CRLs (with revocation data), and comprehensive summary analytics.
 
-Note: IAM Roles Anywhere is a global service but requires region specification. This script uses
-us-west-2 as the primary endpoint for API operations.
+Note: IAM Roles Anywhere is a Regional service: every resource is regional and must be created in
+the same account and Region to be used together (IAM Roles Anywhere User Guide, "What is AWS
+Identity and Access Management Roles Anywhere?"). This script scans each requested Region and
+adds a Region column to every row.
 """
 
 import datetime
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional
+
+from botocore.exceptions import EndpointConnectionError
 
 # Add path to import utils module
 try:
@@ -49,6 +53,24 @@ REQUIRED_ACTIONS = [
 
 args = utils.parse_script_args("Export IAM Roles Anywhere profiles and trust anchors to Excel")
 
+# Regions with an IAM Roles Anywhere endpoint, per "AWS Identity and Access Management Roles
+# Anywhere endpoints and quotas" (checked 12.23.2026, 36 Regions, GovCloud included):
+# https://docs.aws.amazon.com/general/latest/gr/rolesanywhere.html
+# This list is NOT used to skip anything. A Region outside it is still tried (a newly
+# launched Region is never silently missed); only if that attempt fails with
+# EndpointConnectionError is it reported as "Not offered". Inside the list,
+# EndpointConnectionError is a real failure and stays FAILED.
+DOCUMENTED_REGIONS = frozenset({
+    'us-east-1', 'us-east-2', 'us-west-1', 'us-west-2', 'af-south-1', 'ap-east-1',
+    'ap-east-2', 'ap-south-1', 'ap-south-2', 'ap-northeast-1', 'ap-northeast-2',
+    'ap-northeast-3', 'ap-southeast-1', 'ap-southeast-2', 'ap-southeast-3',
+    'ap-southeast-4', 'ap-southeast-5', 'ap-southeast-6', 'ap-southeast-7',
+    'ca-central-1', 'ca-west-1', 'eu-central-1', 'eu-central-2', 'eu-north-1',
+    'eu-south-1', 'eu-south-2', 'eu-west-1', 'eu-west-2', 'eu-west-3', 'il-central-1',
+    'me-central-1', 'me-south-1', 'mx-central-1', 'sa-east-1', 'us-gov-east-1',
+    'us-gov-west-1',
+})
+
 def format_tags(tags: list[dict[str, str]]) -> str:
     """Format tags for display."""
     if not tags:
@@ -57,24 +79,31 @@ def format_tags(tags: list[dict[str, str]]) -> str:
     return ", ".join(tag_strings)
 
 
-def _build_trust_anchor_row(rolesanywhere, anchor: dict[str, Any]) -> dict[str, Any]:
+def _fmt_time(value: Any) -> str:
+    """Format a datetime from the API, or 'N/A'."""
+    if isinstance(value, datetime.datetime):
+        return value.strftime('%Y-%m-%d %H:%M:%S UTC')
+    return 'N/A'
+
+
+def _build_trust_anchor_row(rolesanywhere, anchor: dict[str, Any], region: str) -> dict[str, Any]:
     """
     Build the export row for a single IAM Roles Anywhere trust anchor.
 
     Extracted so per-item processing can be wrapped in try/except by the
-    caller: a malformed trust anchor entry must not sink the whole
-    account-scope collection. Fields are read with ``.get()`` and a safe
-    default for the same reason.
+    caller: a malformed trust anchor entry must not sink the whole Region.
+    Fields are read with ``.get()`` and a safe default for the same reason.
 
     Args:
-        rolesanywhere: The boto3 IAM Roles Anywhere client.
+        rolesanywhere: The boto3 IAM Roles Anywhere client for ``region``.
         anchor: A single trustAnchors entry from list_trust_anchors.
+        region: The Region the trust anchor lives in.
 
     Returns:
         dict: The assembled trust anchor row.
     """
     trust_anchor_id = anchor.get('trustAnchorId', 'N/A')
-    utils.log_info(f"Processing trust anchor: {anchor.get('name', trust_anchor_id)}")
+    utils.log_info(f"Processing trust anchor in {region}: {anchor.get('name', trust_anchor_id)}")
 
     detail_response = rolesanywhere.get_trust_anchor(trustAnchorId=trust_anchor_id)
     anchor_detail = detail_response.get('trustAnchor', {})
@@ -91,98 +120,38 @@ def _build_trust_anchor_row(rolesanywhere, anchor: dict[str, Any]) -> dict[str, 
     else:
         source_arn = 'N/A'
 
-    created_at = anchor_detail.get('createdAt')
-    updated_at = anchor_detail.get('updatedAt')
-
     return {
+        'Region': region,
         'Trust Anchor ARN': anchor_detail.get('trustAnchorArn', 'N/A'),
         'Trust Anchor ID': trust_anchor_id,
         'Name': anchor_detail.get('name', 'N/A'),
         'Status': 'Enabled' if anchor_detail.get('enabled', False) else 'Disabled',
         'Source Type': source_type,
         'Source ARN/Reference': source_arn,
-        'Created At': created_at.strftime('%Y-%m-%d %H:%M:%S UTC') if isinstance(created_at, datetime.datetime) else 'N/A',
-        'Updated At': updated_at.strftime('%Y-%m-%d %H:%M:%S UTC') if isinstance(updated_at, datetime.datetime) else 'N/A',
+        'Created At': _fmt_time(anchor_detail.get('createdAt')),
+        'Updated At': _fmt_time(anchor_detail.get('updatedAt')),
         'Tags': format_tags(anchor_detail.get('tags', []))
     }
 
 
-def collect_trust_anchors() -> list[dict[str, Any]]:
-    """
-    Collect IAM Roles Anywhere Trust Anchors.
-
-    Not wrapped in ``aws_error_handler`` and does not swallow errors to an
-    empty list: a swallowed error here would be indistinguishable from a
-    genuinely empty account (no trust anchors configured), producing silent
-    data loss (see the 07.15.2026 / 07.16.2026 silent-collection-failure
-    audits). IAM Roles Anywhere is a global, account-scope service (not
-    multi-region -- see scripts/iam_export.py for the account-scope
-    reference pattern this follows, and scripts/shield_export.py /
-    scripts/lambda_export.py for the same fix applied there). Account-scope
-    failures (client creation, pagination, a real API error) are allowed to
-    raise so the caller (main) can record this scope as *failed* rather than
-    *empty*. Per-item errors are contained internally (logged and skipped).
-
-    Returns:
-        list: List of trust anchor information dictionaries.
-
-    Raises:
-        Exception: Any AWS/pagination error for the account scope (caller
-            records it as a failed scope; it is never masked as empty).
-    """
-    utils.log_info("Collecting IAM Roles Anywhere Trust Anchors...")
-
-    # IAM Roles Anywhere is a global service - use partition-aware home region
-    home_region = utils.get_partition_default_region()
-    rolesanywhere = utils.get_boto3_client('rolesanywhere', region_name=home_region)
-    trust_anchors = []
-
-    # List all trust anchors
-    paginator = rolesanywhere.get_paginator('list_trust_anchors')
-    total_anchors = 0
-    skipped = 0
-
-    for page in paginator.paginate():
-        anchors = page.get('trustAnchors', [])
-        total_anchors += len(anchors)
-
-        for anchor in anchors:
-            try:
-                trust_anchors.append(_build_trust_anchor_row(rolesanywhere, anchor))
-            except Exception as e:
-                skipped += 1
-                anchor_id = anchor.get('trustAnchorId', 'Unknown') if isinstance(anchor, dict) else 'Unknown'
-                utils.log_error(f"Skipping trust anchor '{anchor_id}' due to a processing error", e)
-                continue
-
-    if skipped:
-        utils.log_warning(
-            f"{skipped} of {total_anchors} trust anchor(s) were skipped due to "
-            "processing errors (see log above); the remaining trust anchors were still collected."
-        )
-
-    utils.log_success(f"Successfully collected {len(trust_anchors)} trust anchors")
-
-    return trust_anchors
-
-def _build_profile_row(rolesanywhere, profile: dict[str, Any]) -> dict[str, Any]:
+def _build_profile_row(rolesanywhere, profile: dict[str, Any], region: str) -> dict[str, Any]:
     """
     Build the export row for a single IAM Roles Anywhere profile.
 
     Extracted so per-item processing can be wrapped in try/except by the
-    caller: a malformed profile entry must not sink the whole account-scope
-    collection. Fields are read with ``.get()`` and a safe default for the
-    same reason.
+    caller: a malformed profile entry must not sink the whole Region. Fields
+    are read with ``.get()`` and a safe default for the same reason.
 
     Args:
-        rolesanywhere: The boto3 IAM Roles Anywhere client.
+        rolesanywhere: The boto3 IAM Roles Anywhere client for ``region``.
         profile: A single profiles entry from list_profiles.
+        region: The Region the profile lives in.
 
     Returns:
         dict: The assembled profile row.
     """
     profile_id = profile.get('profileId', 'N/A')
-    utils.log_info(f"Processing profile: {profile.get('name', profile_id)}")
+    utils.log_info(f"Processing profile in {region}: {profile.get('name', profile_id)}")
 
     detail_response = rolesanywhere.get_profile(profileId=profile_id)
     profile_detail = detail_response.get('profile', {})
@@ -202,10 +171,8 @@ def _build_profile_row(rolesanywhere, profile: dict[str, Any]) -> dict[str, Any]
     session_duration = profile_detail.get('durationSeconds', 3600)
     session_duration_hours = session_duration / 3600
 
-    created_at = profile_detail.get('createdAt')
-    updated_at = profile_detail.get('updatedAt')
-
     return {
+        'Region': region,
         'Profile ARN': profile_detail.get('profileArn', 'N/A'),
         'Profile ID': profile_id,
         'Name': profile_detail.get('name', 'N/A'),
@@ -218,143 +185,157 @@ def _build_profile_row(rolesanywhere, profile: dict[str, Any]) -> dict[str, Any]
         'Managed Policy Count': len(managed_policies),
         'Has Inline Policy': 'Yes' if inline_policy_count > 0 else 'No',
         'Require Instance Properties': 'Yes' if profile_detail.get('requireInstanceProperties', False) else 'No',
-        'Created At': created_at.strftime('%Y-%m-%d %H:%M:%S UTC') if isinstance(created_at, datetime.datetime) else 'N/A',
-        'Updated At': updated_at.strftime('%Y-%m-%d %H:%M:%S UTC') if isinstance(updated_at, datetime.datetime) else 'N/A',
+        'Created At': _fmt_time(profile_detail.get('createdAt')),
+        'Updated At': _fmt_time(profile_detail.get('updatedAt')),
         'Tags': format_tags(profile_detail.get('tags', []))
     }
 
 
-def collect_profiles() -> list[dict[str, Any]]:
+def _build_crl_row(rolesanywhere, crl: dict[str, Any], region: str) -> dict[str, Any]:
     """
-    Collect IAM Roles Anywhere Profiles.
-
-    Not wrapped in ``aws_error_handler`` and does not swallow errors to an
-    empty list: a swallowed error here would be indistinguishable from a
-    genuinely empty account (no profiles configured), producing silent data
-    loss (see the 07.15.2026 / 07.16.2026 silent-collection-failure audits).
-    IAM Roles Anywhere is a global, account-scope service (not multi-region
-    -- see scripts/iam_export.py for the account-scope reference pattern
-    this follows, and scripts/shield_export.py / scripts/lambda_export.py
-    for the same fix applied there). Account-scope failures (client
-    creation, pagination, a real API error) are allowed to raise so the
-    caller (main) can record this scope as *failed* rather than *empty*.
-    Per-item errors are contained internally (logged and skipped).
-
-    Returns:
-        list: List of profile information dictionaries.
-
-    Raises:
-        Exception: Any AWS/pagination error for the account scope (caller
-            records it as a failed scope; it is never masked as empty).
+    Build the export row for a single CRL. If the detail call fails, the row is
+    built from the list entry and the unreadable fields say 'Unknown'.
     """
-    utils.log_info("Collecting IAM Roles Anywhere Profiles...")
-
-    # IAM Roles Anywhere is a global service - use partition-aware home region
-    home_region = utils.get_partition_default_region()
-    rolesanywhere = utils.get_boto3_client('rolesanywhere', region_name=home_region)
-    profiles = []
-
-    # List all profiles
-    paginator = rolesanywhere.get_paginator('list_profiles')
-    total_profiles = 0
-    skipped = 0
-
-    for page in paginator.paginate():
-        page_profiles = page.get('profiles', [])
-        total_profiles += len(page_profiles)
-
-        for profile in page_profiles:
-            try:
-                profiles.append(_build_profile_row(rolesanywhere, profile))
-            except Exception as e:
-                skipped += 1
-                profile_id = profile.get('profileId', 'Unknown') if isinstance(profile, dict) else 'Unknown'
-                utils.log_error(f"Skipping profile '{profile_id}' due to a processing error", e)
-                continue
-
-    if skipped:
-        utils.log_warning(
-            f"{skipped} of {total_profiles} profile(s) were skipped due to "
-            "processing errors (see log above); the remaining profiles were still collected."
-        )
-
-    utils.log_success(f"Successfully collected {len(profiles)} profiles")
-
-    return profiles
-
-@utils.aws_error_handler("Collecting CRLs", default_return=[])
-def collect_crls() -> list[dict[str, Any]]:
-    """Collect IAM Roles Anywhere Certificate Revocation Lists (CRLs)."""
-    utils.log_info("Collecting IAM Roles Anywhere CRLs...")
-
-    # IAM Roles Anywhere is a global service - use partition-aware home region
-
-
-    home_region = utils.get_partition_default_region()
-
-
-    rolesanywhere = utils.get_boto3_client('rolesanywhere', region_name=home_region)
-    crls = []
+    crl_id = crl.get('crlId', 'N/A')
+    utils.log_info(f"Processing CRL in {region}: {crl.get('name', crl_id)}")
 
     try:
-        # List all CRLs
-        paginator = rolesanywhere.get_paginator('list_crls')
-
-        for page in paginator.paginate():
-            for crl in page.get('crls', []):
-                crl_id = crl.get('crlId', 'N/A')
-                utils.log_info(f"Processing CRL: {crl.get('name', crl_id)}")
-
-                # Get detailed information
-                try:
-                    detail_response = rolesanywhere.get_crl(crlId=crl_id)
-                    crl_detail = detail_response.get('crl', {})
-
-                    # Extract CRL data source (S3)
-                    crl_data = crl_detail.get('crlData', 'N/A')
-                    if crl_data and crl_data != 'N/A':
-                        crl_data_display = f"S3 Bucket Object (Length: {len(crl_data)} bytes)"
-                    else:
-                        crl_data_display = "N/A"
-
-                    # Trust anchor association
-                    trust_anchor_arn = crl_detail.get('trustAnchorArn', 'N/A')
-
-                    crl_info = {
-                        'CRL ARN': crl_detail.get('crlArn', 'N/A'),
-                        'CRL ID': crl_id,
-                        'Name': crl_detail.get('name', 'N/A'),
-                        'Status': 'Enabled' if crl_detail.get('enabled', False) else 'Disabled',
-                        'CRL Data Source': crl_data_display,
-                        'Trust Anchor ARN': trust_anchor_arn,
-                        'Created At': crl_detail.get('createdAt', 'N/A').strftime('%Y-%m-%d %H:%M:%S UTC') if isinstance(crl_detail.get('createdAt'), datetime.datetime) else 'N/A',
-                        'Updated At': crl_detail.get('updatedAt', 'N/A').strftime('%Y-%m-%d %H:%M:%S UTC') if isinstance(crl_detail.get('updatedAt'), datetime.datetime) else 'N/A',
-                        'Tags': format_tags(crl_detail.get('tags', []))
-                    }
-
-                    crls.append(crl_info)
-
-                except Exception as e:
-                    utils.log_warning(f"Could not get details for CRL {crl_id}: {e}")
-                    # Add basic info even if details fail
-                    crls.append({
-                        'CRL ARN': crl.get('crlArn', 'N/A'),
-                        'CRL ID': crl_id,
-                        'Name': crl.get('name', 'N/A'),
-                        'Status': 'Enabled' if crl.get('enabled', False) else 'Disabled',
-                        'CRL Data Source': 'Unknown',
-                        'Trust Anchor ARN': 'Unknown',
-                        'Created At': 'Unknown',
-                        'Updated At': 'Unknown',
-                        'Tags': 'Unknown'
-                    })
-
-        utils.log_success(f"Successfully collected {len(crls)} CRLs")
-
+        crl_detail = rolesanywhere.get_crl(crlId=crl_id).get('crl', {})
     except Exception as e:
-        utils.log_warning(f"No CRLs found or service not configured: {e}")
+        utils.log_warning(f"Could not get details for CRL {crl_id} in {region}: {e}")
+        return {
+            'Region': region,
+            'CRL ARN': crl.get('crlArn', 'N/A'),
+            'CRL ID': crl_id,
+            'Name': crl.get('name', 'N/A'),
+            'Status': 'Enabled' if crl.get('enabled', False) else 'Disabled',
+            'CRL Data Source': 'Unknown',
+            'Trust Anchor ARN': 'Unknown',
+            'Created At': 'Unknown',
+            'Updated At': 'Unknown',
+            'Tags': 'Unknown'
+        }
 
-    return crls
+    crl_data = crl_detail.get('crlData')
+    crl_data_display = f"CRL data present (Length: {len(crl_data)} bytes)" if crl_data else "N/A"
+
+    return {
+        'Region': region,
+        'CRL ARN': crl_detail.get('crlArn', 'N/A'),
+        'CRL ID': crl_id,
+        'Name': crl_detail.get('name', 'N/A'),
+        'Status': 'Enabled' if crl_detail.get('enabled', False) else 'Disabled',
+        'CRL Data Source': crl_data_display,
+        'Trust Anchor ARN': crl_detail.get('trustAnchorArn', 'N/A'),
+        'Created At': _fmt_time(crl_detail.get('createdAt')),
+        'Updated At': _fmt_time(crl_detail.get('updatedAt')),
+        'Tags': format_tags(crl_detail.get('tags', []))
+    }
+
+
+def _collect_listed(rolesanywhere, operation: str, key: str, builder, region: str, label: str):
+    """
+    List every page of ``operation`` and build one row per item.
+
+    A list error propagates (a Region that cannot be read is a failed Region,
+    never an empty one). A per-item error is logged and counted, and the count
+    is returned so the workbook can state it.
+    """
+    rows: list[dict[str, Any]] = []
+    total = 0
+    skipped = 0
+    for page in utils.iter_pages(rolesanywhere, operation):
+        for item in page.get(key, []):
+            total += 1
+            try:
+                rows.append(builder(rolesanywhere, item, region))
+            except Exception as e:
+                skipped += 1
+                utils.log_error(f"Skipping {label} in {region} due to a processing error", e)
+    if skipped:
+        utils.log_warning(
+            f"{skipped} of {total} {label}(s) in {region} were skipped due to processing "
+            "errors (see log above); the remaining ones were still collected."
+        )
+    return rows, skipped
+
+
+def _scan_region(region: str) -> dict[str, Any]:
+    """
+    Scan one Region for trust anchors, profiles and CRLs.
+
+    Deliberately does NOT swallow errors: an API/permission failure must
+    propagate so ``scan_regions_concurrent(..., collect_failures=True)`` records
+    the Region as failed instead of reporting "not configured". The one
+    exception is a Region with no IAM Roles Anywhere endpoint, which is returned
+    as a 'not offered' note (see DOCUMENTED_REGIONS).
+    """
+    result: dict[str, Any] = {
+        'region': region, 'trust_anchors': [], 'profiles': [], 'crls': [],
+        'skipped': 0, 'not_offered': None,
+    }
+    if not utils.is_aws_region(region):
+        raise ValueError(f"Invalid AWS Region: {region}")
+
+    rolesanywhere = utils.get_boto3_client('rolesanywhere', region_name=region)
+    try:
+        result['trust_anchors'], n1 = _collect_listed(
+            rolesanywhere, 'list_trust_anchors', 'trustAnchors',
+            _build_trust_anchor_row, region, 'trust anchor')
+        result['profiles'], n2 = _collect_listed(
+            rolesanywhere, 'list_profiles', 'profiles',
+            _build_profile_row, region, 'profile')
+        result['crls'], n3 = _collect_listed(
+            rolesanywhere, 'list_crls', 'crls', _build_crl_row, region, 'CRL')
+    except EndpointConnectionError as e:
+        if region in DOCUMENTED_REGIONS:
+            raise  # offered here, so an unreachable endpoint is a real failure
+        msg = (f"Not offered in {region}: no reachable IAM Roles Anywhere endpoint "
+               f"(Region is not in the documented endpoint list): {e}")
+        utils.log_warning(msg)
+        result.update(trust_anchors=[], profiles=[], crls=[], not_offered=msg)
+        return result
+    result['skipped'] = n1 + n2 + n3
+    utils.log_info(
+        f"{region}: {len(result['trust_anchors'])} trust anchors, "
+        f"{len(result['profiles'])} profiles, {len(result['crls'])} CRLs"
+    )
+    return result
+
+
+def collect_all(regions: list[str]):
+    """
+    Scan every Region. Returns ``(trust_anchors, profiles, crls, notes, failed_regions)``
+    where ``failed_regions`` is a list of ``(region, error)`` tuples.
+    """
+    results, failed_regions = utils.scan_regions_concurrent(
+        regions=regions,
+        scan_function=_scan_region,
+        show_progress=True,
+        collect_failures=True,
+    )
+    results = sorted(results, key=lambda r: r['region'])
+    trust_anchors = [row for r in results for row in r['trust_anchors']]
+    profiles = [row for r in results for row in r['profiles']]
+    crls = [row for r in results for row in r['crls']]
+
+    notes: list[tuple[str, str]] = [(
+        'Regions scanned',
+        f"IAM Roles Anywhere is regional; {len(regions)} Region(s) were requested: "
+        f"{', '.join(sorted(regions))}. Resources in any other Region are not in this workbook.",
+    )]
+    for r in results:
+        if r['not_offered']:
+            notes.append((f"Not offered: {r['region']}", r['not_offered']))
+        if r['skipped']:
+            notes.append((
+                f"Skipped items: {r['region']}",
+                f"{r['skipped']} item(s) failed to process and are not in the sheets (see log).",
+            ))
+    for region, error in sorted(failed_regions):
+        notes.append((f"Failed: {region}", f"Not collected: {error}"))
+    return trust_anchors, profiles, crls, notes, failed_regions
+
 
 def create_summary(trust_anchors: list[dict], profiles: list[dict], crls: list[dict]) -> dict[str, Any]:
     """Create summary statistics for IAM Roles Anywhere."""
@@ -379,6 +360,7 @@ def create_summary(trust_anchors: list[dict], profiles: list[dict], crls: list[d
             'CRLs - Disabled',
             '',
             'Configuration Status',
+            'Regions With Resources',
         ],
         'Count': [
             len(trust_anchors),
@@ -399,14 +381,16 @@ def create_summary(trust_anchors: list[dict], profiles: list[dict], crls: list[d
             len([c for c in crls if c.get('Status') == 'Enabled']),
             len([c for c in crls if c.get('Status') == 'Disabled']),
             '',
-            'Configured' if (trust_anchors or profiles or crls) else 'Not Configured'
+            'Configured' if (trust_anchors or profiles or crls) else 'Not Configured',
+            len({r.get('Region') for r in trust_anchors + profiles + crls}),
         ]
     }
 
     return summary
 
 def export_to_excel(trust_anchors: list[dict], profiles: list[dict], crls: list[dict],
-                   account_id: str, account_name: str) -> str:
+                   account_id: str, account_name: str,
+                   notes: Optional[list[tuple[str, str]]] = None) -> Optional[str]:
     """Export IAM Roles Anywhere data to Excel with multiple sheets."""
     try:
         import pandas as pd
@@ -431,7 +415,7 @@ def export_to_excel(trust_anchors: list[dict], profiles: list[dict], crls: list[
             # Create empty placeholder
             data_frames['Trust Anchors'] = pd.DataFrame({
                 'Status': ['No trust anchors configured'],
-                'Note': ['IAM Roles Anywhere may not be in use or configured in this account']
+                'Note': ['IAM Roles Anywhere may not be in use or configured in the selected Regions']
             })
 
         # Profiles sheet
@@ -442,7 +426,7 @@ def export_to_excel(trust_anchors: list[dict], profiles: list[dict], crls: list[
         else:
             data_frames['Profiles'] = pd.DataFrame({
                 'Status': ['No profiles configured'],
-                'Note': ['IAM Roles Anywhere may not be in use or configured in this account']
+                'Note': ['IAM Roles Anywhere may not be in use or configured in the selected Regions']
             })
 
         # CRLs sheet
@@ -457,7 +441,9 @@ def export_to_excel(trust_anchors: list[dict], profiles: list[dict], crls: list[
             })
 
         # Save using utils function
-        output_path = utils.save_multiple_dataframes_to_excel(data_frames, filename)
+        output_path = utils.save_multiple_dataframes_to_excel(
+            utils.with_coverage_notes(data_frames, notes or []), filename
+        )
 
         if output_path:
             utils.log_success("IAM Roles Anywhere data exported successfully!")
@@ -476,21 +462,13 @@ def main():
     """
     Main function to orchestrate IAM Roles Anywhere data collection.
 
-    IAM Roles Anywhere is a global, account-scope service (not
-    multi-region), so failures are tracked per account-scope collector
-    rather than via ``utils.scan_regions_concurrent`` (see
-    scripts/iam_export.py for the account-scope reference pattern, and
-    scripts/shield_export.py / scripts/lambda_export.py for the finalize
-    shape this follows). Trust anchors and profiles are the two PRIMARY
-    scopes: a real API error in either must propagate to ``failed_scopes``,
-    never collapse into "not configured". This exporter always writes a
-    workbook (a forced Summary sheet plus placeholder sheets for empty
-    categories), so a partial/failed export still lands a file -- but a
-    failed scope is always also surfaced via
-    ``utils.report_collection_failures`` + a non-zero exit; it must never be
-    silently collapsed into "genuinely empty" (07.15.2026 / 07.16.2026
-    audits). CRLs remain an enrichment scope that degrades gracefully via
-    its own ``aws_error_handler`` decorator.
+    IAM Roles Anywhere is regional, so every requested Region is scanned with
+    ``utils.scan_regions_concurrent(..., collect_failures=True)`` and a Region
+    that cannot be read is recorded as a failed scope, never as "not
+    configured". This exporter always writes a workbook (a forced Summary sheet
+    plus placeholder sheets for empty categories, and Coverage Notes naming the
+    Regions covered), but a failed Region is always also surfaced via
+    ``utils.report_collection_failures`` + a non-zero exit.
     """
     try:
         # Check dependencies
@@ -513,42 +491,22 @@ def main():
 
         utils.log_success("AWS credentials validated")
 
+        regions = utils.prompt_region_selection()
+        if regions == 'back':
+            sys.exit(10)
+        if regions == 'exit':
+            sys.exit(11)
+
         utils.log_info("Starting IAM Roles Anywhere data collection...")
         print("====================================================================")
         print("\nNOTE: IAM Roles Anywhere enables workloads outside AWS to assume")
-        print("IAM roles using X.509 certificates. If not configured, this export")
-        print("will create a report indicating the service is not in use.")
+        print("IAM roles using X.509 certificates. It is a Regional service, so each")
+        print("selected Region is scanned. If not configured, this export will create")
+        print("a report indicating the service is not in use.")
         print("====================================================================\n")
 
-        # Account-scope failure tracking (see scripts/iam_export.py).
-        failed_scopes = []
-
-        # Collect data
-        # STEP 1: Collect Trust Anchors (PRIMARY scope -- a real API error
-        # here must propagate to failed_scopes, never collapse into an
-        # empty list that reads as "not configured").
-        utils.log_info("Phase 1: Collecting Trust Anchors...")
-        try:
-            trust_anchors = collect_trust_anchors()
-        except Exception as e:
-            failed_scopes.append(('trust_anchors', str(e)))
-            utils.log_error(f"Trust anchors collection failed: {e}")
-            trust_anchors = []
-
-        # STEP 2: Collect Profiles (PRIMARY scope -- same rule as above).
-        utils.log_info("Phase 2: Collecting Profiles...")
-        try:
-            profiles = collect_profiles()
-        except Exception as e:
-            failed_scopes.append(('profiles', str(e)))
-            utils.log_error(f"Profiles collection failed: {e}")
-            profiles = []
-
-        # STEP 3: Collect CRLs (enrichment -- degrades gracefully via its
-        # own aws_error_handler decorator; a failure here does not fail the
-        # whole export).
-        utils.log_info("Phase 3: Collecting CRLs...")
-        crls = collect_crls()
+        trust_anchors, profiles, crls, notes, failed_regions = collect_all(regions)
+        failed_scopes = [(f"rolesanywhere ({region})", error) for region, error in failed_regions]
 
         print("\n====================================================================")
         print("COLLECTION COMPLETE")
@@ -558,13 +516,13 @@ def main():
         # workbook (forced Summary sheet + placeholder sheets), even when a
         # primary scope failed (see
         # .collab/audit/07.16.2026-silent-collection-failure-blast-radius.md).
-        filename = export_to_excel(trust_anchors, profiles, crls, account_id, account_name)
+        filename = export_to_excel(trust_anchors, profiles, crls, account_id, account_name, notes)
 
         if filename:
             if not trust_anchors and not profiles and not crls and not failed_scopes:
                 # Genuinely empty: both primary scopes succeeded and there is
                 # simply nothing configured.
-                utils.log_info("IAM Roles Anywhere is not configured in this account")
+                utils.log_info("IAM Roles Anywhere is not configured in the selected Regions")
                 utils.log_info("The export file contains informational placeholders")
             else:
                 utils.log_info(f"Total trust anchors: {len(trust_anchors)}")
