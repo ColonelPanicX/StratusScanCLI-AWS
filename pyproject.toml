@@ -7,7 +7,7 @@ name = "stratusscancli-aws"
 version = "0.8.0-beta"
 description = "AWS defensive security scanning and auditing tool for resource exports"
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.9"
 license = {text = "GPL-3.0"}
 
 authors = [
@@ -32,6 +32,7 @@ classifiers = [
     "License :: OSI Approved :: GNU General Public License v3 (GPLv3)",
     "Operating System :: OS Independent",
     "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.9",
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
@@ -116,8 +117,8 @@ exclude = '''
 # Ruff - Fast linter (replaces flake8, isort, etc.)
 [tool.ruff]
 line-length = 100
-# Linter target stays at py39 for now; runtime floor is 3.10 (see requires-python).
-# Annotation modernization (UP045 Optional -> X | None) is tracked separately.
+# Runtime floor is 3.9 (AWS CloudShell ships 3.9 on Amazon Linux 2023); see requires-python.
+# Do not use 3.10+ features; tests/test_python39_compat.py enforces the grammar floor.
 target-version = "py39"
 
 # Exclude directories

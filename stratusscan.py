@@ -32,6 +32,8 @@ Deployment Structure:
 - Account mappings and configuration are stored in config.json
 """
 
+from __future__ import annotations
+
 import argparse
 import contextlib
 import datetime
@@ -41,7 +43,6 @@ import sys
 import time
 import zipfile
 from pathlib import Path
-from typing import Optional
 
 # Add the current directory to the path to ensure we can import utils
 sys.path.append(os.path.dirname(os.path.abspath(__file__)))
@@ -1644,7 +1645,7 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _run_dry_run(regions: Optional[str] = None) -> None:
+def _run_dry_run(regions: str | None = None) -> None:
     """Validate credentials and config, print a summary, then exit 0 (1 if invalid)."""
     print("\nStratusScanCLI-AWS — dry run")
     print("=" * 60)

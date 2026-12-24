@@ -35,6 +35,8 @@ failure is listed on the 'Collection Warnings' sheet and in the log.
 Output: Excel workbook with Summary, WorkSpaces and Collection Warnings sheets.
 """
 
+from __future__ import annotations
+
 import datetime
 import sys
 from pathlib import Path
