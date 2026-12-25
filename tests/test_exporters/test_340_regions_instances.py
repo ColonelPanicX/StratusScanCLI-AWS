@@ -225,8 +225,8 @@ class TestIdentityCenterEveryInstance:
         assert [i["InstanceArn"] for i in found] == [ORG_ARN, ACCT_ARN]
         assert [i["PrimaryRegion"] for i in found] == ["us-east-1", "eu-west-1"]
         assert [i["OwnerAccountId"] for i in found] == ["111111111111", "222222222222"]
-        assert found[0]["InstanceType"].startswith("Organization instance")
-        assert found[1]["InstanceType"].startswith("Account instance")
+        assert found[0]["InstanceType"] == "Organization instance"
+        assert found[1]["InstanceType"] == "Account instance"
 
     @needs_region_scope
     def test_denied_describe_organization_leaves_type_undetermined_not_missing(self, monkeypatch):
@@ -237,7 +237,7 @@ class TestIdentityCenterEveryInstance:
     @needs_region_scope
     def test_account_not_in_an_organization_means_account_instances(self, monkeypatch):
         found = _discover(monkeypatch, org_error="AWSOrganizationsNotInUseException")
-        assert all(i["InstanceType"].startswith("Account instance") for i in found)
+        assert all(i["InstanceType"] == "Account instance" for i in found)
 
     @needs_region_scope
     def test_each_instance_is_read_from_its_own_region_and_rows_are_tagged(self, monkeypatch):
@@ -257,8 +257,8 @@ class TestIdentityCenterEveryInstance:
             (ORG_ARN, "us-east-1", "111111111111", "ps-us-east-1"),
             (ACCT_ARN, "eu-west-1", "222222222222", "ps-eu-west-1"),
         ]
-        assert rows[0]["Instance Type"].startswith("Organization")
-        assert rows[1]["Instance Type"].startswith("Account")
+        assert rows[0]["Instance Type"] == "Organization instance"
+        assert rows[1]["Instance Type"] == "Account instance"
 
     @needs_region_scope
     def test_one_instance_failing_is_recorded_and_the_other_is_kept(self, monkeypatch):
@@ -282,7 +282,9 @@ class TestIdentityCenterEveryInstance:
         assert list(df["Instance ARN"]) == [ORG_ARN, ACCT_ARN]
         assert list(df["Collected"]) == ["Yes", "Yes"]
         text = " ".join(f"{i} {t}" for i, t in idc._identity_center_notes())
-        assert "2 instance(s)" in text and "inferred" in text
+        assert "2 instance(s)" in text
+        assert "inferred" not in text and "Undocumented edge case" in text
+        assert "organization-instances-identity-center.html" in text
 
     @needs_region_scope
     def test_a_non_active_instance_is_listed_and_stated_not_silently_dropped(self, monkeypatch):

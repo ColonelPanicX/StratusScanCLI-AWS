@@ -114,12 +114,27 @@ def _identity_center_notes():
         'row carries the Instance ARN, owner account, primary Region and type columns.',
     ), (
         'IAM Identity Center instance type',
-        'The ListInstances response has no organization/account field (InstanceMetadata, '
-        'sso-admin API Reference). The type is inferred: an instance owned by the '
-        'Organizations management account (organizations DescribeOrganization) is an '
-        'organization instance; an instance owned by any other account, or any instance '
-        'when the account is not in an organization, is an account instance. When '
-        'DescribeOrganization is denied the type is "Undetermined".',
+        'The sso-admin ListInstances response has no field that states the instance type '
+        '(InstanceMetadata carries OwnerAccountId, not a type), so the type is derived from '
+        'the owner account and organizations DescribeOrganization using documented rules. '
+        'An organization instance "must be enabled in your management account" '
+        '(Organization instances of IAM Identity Center, '
+        'https://docs.aws.amazon.com/singlesignon/latest/userguide/'
+        'organization-instances-identity-center.html), and delegated administration does not '
+        'move it ("your IAM Identity Center instance must always reside in the management '
+        'account", Delegated administration, '
+        'https://docs.aws.amazon.com/singlesignon/latest/userguide/delegated-admin.html). '
+        'An account instance is created from a member account or a standalone account '
+        '(Account instances of IAM Identity Center, '
+        'https://docs.aws.amazon.com/singlesignon/latest/userguide/'
+        'account-instances-identity-center.html). So an instance owned by the management '
+        'account is labeled "Organization instance"; an instance owned by any other account, '
+        'or any instance when the account is not in an organization, is labeled '
+        '"Account instance". If DescribeOrganization is denied the type is "Undetermined". '
+        'Undocumented edge case: no AWS page states what happens to an account instance when '
+        'its standalone account later creates an organization and becomes the management '
+        'account, and no page says a management account cannot hold an account instance. '
+        'If that occurs, this export would label the instance "Organization instance".',
     )]
     for inst in _INSTANCES:
         if not _instance_collectable(inst):
@@ -180,14 +195,21 @@ def _management_account_id():
 
 
 def _instance_type(instance, management_account, state):
-    """Organization or account instance, inferred from the owner account (see notes)."""
+    """
+    Organization or account instance, from the owner account (rules in the notes).
+
+    Documented rules: an organization instance is enabled in the management account;
+    an account instance is created from a member or standalone account. The one case
+    the docs do not cover (a standalone account's account instance, then the account
+    creates an organization) is named in the Coverage Notes entry.
+    """
     if state == 'no-org':
-        return 'Account instance (inferred: account is not in an organization)'
+        return 'Account instance'
     if state == 'unknown' or not instance.get('OwnerAccountId'):
         return 'Undetermined (organizations:DescribeOrganization unavailable)'
     if instance['OwnerAccountId'] == management_account:
-        return 'Organization instance (inferred: owned by the management account)'
-    return 'Account instance (inferred: not owned by the management account)'
+        return 'Organization instance'
+    return 'Account instance'
 
 
 def discover_identity_center_instances():
