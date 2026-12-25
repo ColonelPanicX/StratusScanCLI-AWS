@@ -9,7 +9,10 @@ on:
 jobs:
   test:
     name: Python ${{ matrix.python-version }}
-    runs-on: ubuntu-latest
+    # Pinned: actions/setup-python has no Python 3.9 build for ubuntu-latest (26.04);
+    # its versions-manifest lists 3.9.25 for 22.04 and 24.04 only. 3.9 is CloudShell's
+    # Python (Issue #339), so the floor must stay tested.
+    runs-on: ubuntu-24.04
 
     strategy:
       fail-fast: false
